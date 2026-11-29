@@ -278,6 +278,22 @@ pub fn seek_seconds(cx: &mut App, seconds: f32) {
 pub fn cycle_repeat(cx: &mut App) {
     update(cx, |state| state.repeat = state.repeat.cycled());
     cx.refresh_windows();
+    crate::services::config::touch(cx);
+}
+
+/// 启动时把配置文件里的音量、循环模式落回引擎（在 [`init`] 之后调用）。
+///
+/// 不复用 [`set_volume`]：那条路会顺手把配置再写一遍，启动时没必要。
+pub fn restore_settings(cx: &mut App, settings: &crate::services::config::Settings) {
+    let volume = if settings.volume.is_finite() {
+        settings.volume.clamp(0., 1.)
+    } else {
+        DEFAULT_VOLUME
+    };
+    if let Some(engine) = cx.try_global::<Engine>() {
+        engine.volume.set(volume);
+    }
+    update(cx, |state| state.repeat = settings.repeat.into());
 }
 
 /// 当前音量（0..=1）。
@@ -304,6 +320,8 @@ pub fn set_volume(cx: &mut App, volume: f32) {
     }
     // 音量浮层里的百分比是每帧读状态的，改完要让窗口重画。
     cx.refresh_windows();
+    // 记进配置文件（防抖，拖动时不会一串写盘）。
+    crate::services::config::touch(cx);
 }
 
 /// 歌词文件刚被改过：正在放的就是这首歌时重读一遍 `.lrc`，浮动栏立刻跟上。
@@ -426,9 +444,7 @@ fn probe_hint(path: &Path) -> Option<ProbeHint> {
         .to_ascii_lowercase();
 
     Some(match extension.as_str() {
-        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "mov" => {
-            ProbeHint::Mime("audio/mp4")
-        }
+        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "mov" => ProbeHint::Mime("audio/mp4"),
         "aac" => ProbeHint::Extension("aac"),
         "mp3" => ProbeHint::Extension("mp3"),
         "flac" => ProbeHint::Extension("flac"),
@@ -585,8 +601,7 @@ mod tests {
 
         let file = File::open(&path).expect("打开测试音频");
         let byte_len = file.metadata().expect("读元数据").len();
-        let mut decoder =
-            decoder_for(BufReader::new(file), byte_len, &path).expect("应能解码 wav");
+        let mut decoder = decoder_for(BufReader::new(file), byte_len, &path).expect("应能解码 wav");
 
         // 先正常读掉一点，模拟「已经播到中段」。
         for _ in 0..44_100 {
@@ -611,10 +626,12 @@ mod tests {
     /// 其余常见格式给扩展名，不认识的交给内容探测。
     #[test]
     fn probe_hints_cover_the_known_families() {
-        let hint = |name: &str| probe_hint(Path::new(name)).map(|hint| match hint {
-            ProbeHint::Extension(extension) => extension.to_string(),
-            ProbeHint::Mime(mime) => mime.to_string(),
-        });
+        let hint = |name: &str| {
+            probe_hint(Path::new(name)).map(|hint| match hint {
+                ProbeHint::Extension(extension) => extension.to_string(),
+                ProbeHint::Mime(mime) => mime.to_string(),
+            })
+        };
 
         assert_eq!(hint("songs/测试.M4A").as_deref(), Some("audio/mp4"));
         assert_eq!(hint("a.mp3").as_deref(), Some("mp3"));

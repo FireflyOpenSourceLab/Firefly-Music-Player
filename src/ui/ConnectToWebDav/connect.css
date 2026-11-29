@@ -1,0 +1,575 @@
+/* WebDAV 登录页。
+ *
+ * 令牌与 `assets/theme.css` 保持一致（shadcn zinc），这样浏览器里的这一页
+ * 和 FireflyMusic 的弹窗看起来是同一个产品，而不是一个外挂网页。
+ * 页面跟随系统浅色/深色，和应用的 Appearance::System 对齐。 */
+
+:root {
+  color-scheme: light dark;
+
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.141 0.005 285.823);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.967 0.001 286.375);
+  --muted-foreground: oklch(0.552 0.016 285.938);
+  --primary: oklch(0.21 0.006 285.885);
+  --primary-foreground: oklch(0.985 0 0);
+  --border: oklch(0.92 0.004 286.32);
+  --input: oklch(0.92 0.004 286.32);
+  --ring: oklch(0.705 0.015 286.067);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-soft: oklch(0.967 0.019 24);
+  --success: oklch(0.55 0.12 152);
+  --success-soft: oklch(0.955 0.035 152);
+
+  --radius: 0.875rem;
+  --radius-sm: 0.5rem;
+
+  --shadow-card: 0 1px 2px oklch(0 0 0 / 4%), 0 16px 40px -20px oklch(0 0 0 / 22%);
+  --shadow-button: 0 1px 2px oklch(0 0 0 / 8%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: oklch(0.141 0.005 285.823);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.191 0.006 285.86);
+    --muted: oklch(0.274 0.006 286.033);
+    --muted-foreground: oklch(0.705 0.015 286.067);
+    --primary: oklch(0.985 0 0);
+    --primary-foreground: oklch(0.21 0.006 285.885);
+    --border: oklch(1 0 0 / 12%);
+    --input: oklch(1 0 0 / 16%);
+    --ring: oklch(0.552 0.016 285.938);
+    --destructive: oklch(0.704 0.191 22.216);
+    --destructive-soft: oklch(0.28 0.05 25);
+    --success: oklch(0.75 0.14 155);
+    --success-soft: oklch(0.27 0.045 155);
+
+    --shadow-card: 0 1px 2px oklch(0 0 0 / 40%), 0 20px 48px -24px oklch(0 0 0 / 70%);
+    --shadow-button: 0 1px 2px oklch(0 0 0 / 30%);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: clamp(24px, 6vh, 56px) 20px;
+  display: grid;
+  place-items: center;
+
+  background-color: var(--background);
+  /* 顶部一层极淡的暖光，让纯白的页面不至于像一张白纸。 */
+  background-image: radial-gradient(
+    70rem 30rem at 50% -8rem,
+    oklch(0.97 0.012 80 / 55%),
+    transparent 70%
+  );
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC",
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    background-image: radial-gradient(
+      70rem 30rem at 50% -8rem,
+      oklch(0.28 0.012 285 / 65%),
+      transparent 70%
+    );
+  }
+}
+
+::selection {
+  background: oklch(0.86 0.02 285);
+  color: var(--foreground);
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+  font-size: 0.92em;
+}
+
+/* ---- 布局 ---- */
+
+.page {
+  width: 100%;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+
+/* 品牌标记直接用应用图标：PNG 自带圆角和底色，不用再画 svg。 */
+.brand-mark {
+  display: block;
+  flex: none;
+  width: 26px;
+  height: 26px;
+}
+
+.brand-mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.brand-name {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.brand-sep {
+  opacity: 0.45;
+}
+
+.brand-sub {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+
+.card[hidden] {
+  display: none;
+}
+
+.card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 19px;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  color: var(--foreground);
+}
+
+.card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--muted-foreground);
+  text-wrap: pretty;
+}
+
+/* ---- 表单 ---- */
+
+form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.optional {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+}
+
+.input {
+  width: 100%;
+  height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13.5px;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.input::placeholder {
+  color: var(--muted-foreground);
+  opacity: 0.7;
+}
+
+.input:hover {
+  border-color: var(--ring);
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 28%, transparent);
+}
+
+.input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.secret {
+  position: relative;
+}
+
+.secret .input {
+  padding-right: 38px;
+}
+
+.secret-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.secret-toggle:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.secret-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 45%, transparent);
+}
+
+.secret-toggle svg {
+  width: 16px;
+  height: 16px;
+}
+
+.secret-toggle .eye-off,
+.secret-toggle[aria-pressed="true"] .eye-on {
+  display: none;
+}
+
+.secret-toggle[aria-pressed="true"] .eye-off {
+  display: block;
+}
+
+.hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted-foreground);
+}
+
+.hint code,
+.footnote code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.hint-center {
+  text-align: center;
+}
+
+/* ---- 提示条 ---- */
+
+.alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in oklch, var(--destructive) 32%, transparent);
+  background: var(--destructive-soft);
+  color: var(--destructive);
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.alert[hidden] {
+  display: none;
+}
+
+.alert.is-in {
+  animation: alert-in 160ms ease-out both;
+}
+
+@keyframes alert-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---- 按钮 ---- */
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease,
+    transform 60ms ease, opacity 120ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 40%, transparent);
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.btn-primary {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: var(--shadow-button);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--primary) 88%, var(--foreground));
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--muted-foreground);
+  border-color: transparent;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.spinner {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  border: 1.6px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  opacity: 0.9;
+  animation: spin 720ms linear infinite;
+}
+
+.spinner[hidden] {
+  display: none;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* ---- 成功态 ---- */
+
+.card-done {
+  align-items: flex-start;
+  gap: 14px;
+  animation: done-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes done-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.badge-ok {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.badge-ok svg {
+  width: 18px;
+  height: 18px;
+}
+
+.kv {
+  margin: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--border);
+}
+
+.kv-row {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  gap: 12px;
+  padding: 9px 12px;
+  background: var(--card);
+}
+
+.kv dt {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.kv dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.card-done .actions {
+  width: 100%;
+}
+
+/* ---- 页脚 ---- */
+
+.footnote {
+  margin: 0;
+  padding: 0 6px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--muted-foreground);
+  text-align: center;
+  opacity: 0.85;
+}
+
+@media (max-width: 420px) {
+  body {
+    padding: 20px 14px 32px;
+  }
+
+  .card {
+    padding: 20px 18px;
+  }
+
+  .row {
+    grid-template-columns: 1fr;
+  }
+
+  .actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .btn {
+    width: 100%;
+    height: 38px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

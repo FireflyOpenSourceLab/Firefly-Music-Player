@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>连接 WebDAV · FireflyMusic</title>
+    <link rel="icon" type="image/png" href="logo.png" />
+    <link rel="stylesheet" href="connect.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <img src="logo.png" alt="" width="26" height="26" decoding="async" />
+        </span>
+        <span class="brand-name">FireflyMusic</span>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span class="brand-sub">WebDAV</span>
+      </header>
+
+      <main class="card" id="card-form">
+        <div class="card-head">
+          <h1 class="card-title">连接 WebDAV 服务器</h1>
+          <p class="card-desc">
+            填写服务器地址和账号。连接成功后，这个服务器会作为音乐来源加入 FireflyMusic。
+          </p>
+        </div>
+
+        <form id="dav-form" novalidate>
+          <div class="field">
+            <label class="label" for="url">服务器地址</label>
+            <input
+              class="input"
+              id="url"
+              name="url"
+              type="text"
+              inputmode="url"
+              placeholder="https://dav.example.com/music"
+              autocomplete="url"
+              autocapitalize="off"
+              spellcheck="false"
+              required
+              autofocus
+            />
+            <p class="hint">
+              以 <code>http://</code> 或 <code>https://</code> 开头，指向存放音乐的目录。
+            </p>
+          </div>
+
+          <div class="row">
+            <div class="field">
+              <label class="label" for="username">用户名</label>
+              <input
+                class="input"
+                id="username"
+                name="username"
+                type="text"
+                autocomplete="username"
+                autocapitalize="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="field">
+              <label class="label" for="password">密码</label>
+              <div class="secret">
+                <input
+                  class="input"
+                  id="password"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                />
+                <button
+                  class="secret-toggle"
+                  id="toggle-password"
+                  type="button"
+                  aria-label="显示密码"
+                  aria-pressed="false"
+                  tabindex="-1"
+                >
+                  <svg class="eye-on" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"
+                       aria-hidden="true">
+                    <path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12Z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg class="eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"
+                       aria-hidden="true">
+                    <path d="M9.9 5.9A9.6 9.6 0 0 1 12 5.8c6 0 9.5 6.2 9.5 6.2a17 17 0 0 1-2.1 2.9" />
+                    <path d="M6.3 7.9A17 17 0 0 0 2.5 12S6 18.2 12 18.2c1.2 0 2.3-.2 3.3-.6" />
+                    <path d="M10 10a3 3 0 0 0 4.1 4.1" />
+                    <path d="m3.5 3.5 17 17" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label" for="name">
+              显示名称<span class="optional">可选</span>
+            </label>
+            <input
+              class="input"
+              id="name"
+              name="name"
+              type="text"
+              placeholder="我的音乐库"
+              autocomplete="off"
+            />
+          </div>
+
+          <p class="alert alert-error" id="alert" role="alert" hidden></p>
+
+          <div class="actions">
+            <button class="btn btn-ghost" id="cancel" type="button">取消</button>
+            <button class="btn btn-primary" id="submit" type="submit">
+              <span class="spinner" id="spinner" aria-hidden="true" hidden></span>
+              <span id="submit-label">测试并连接</span>
+            </button>
+          </div>
+
+          <p class="hint hint-center" id="form-hint" hidden>
+            浏览器没有自动关闭这个页面，关掉它就行。
+          </p>
+        </form>
+      </main>
+
+      <main class="card card-done" id="card-done" hidden>
+        <span class="badge-ok" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="m4.5 12.5 5 5 10-11" />
+          </svg>
+        </span>
+        <h1 class="card-title">已经连上了</h1>
+        <p class="card-desc" id="done-desc">
+          服务器已加入 FireflyMusic，回到应用里就能在音乐库看到它。
+        </p>
+        <dl class="kv">
+          <div class="kv-row">
+            <dt>名称</dt>
+            <dd id="done-name"></dd>
+          </div>
+          <div class="kv-row">
+            <dt>地址</dt>
+            <dd><code id="done-url"></code></dd>
+          </div>
+        </dl>
+        <div class="actions">
+          <button class="btn btn-primary" id="done-close" type="button">回到 FireflyMusic</button>
+        </div>
+        <p class="hint hint-center" id="done-hint" hidden>现在可以关闭这个标签页了。</p>
+      </main>
+
+      <p class="footnote">
+        这个页面由本机进程提供，账号只会发送到 <code>127.0.0.1</code>，不会离开这台电脑。
+      </p>
+    </div>
+
+    <script>
+      (() => {
+        const token = new URLSearchParams(location.search).get("t") || "";
+
+        const $ = (id) => document.getElementById(id);
+        const form = $("dav-form");
+        const alertBox = $("alert");
+        const submit = $("submit");
+        const submitLabel = $("submit-label");
+        const spinner = $("spinner");
+        const cancel = $("cancel");
+        const password = $("password");
+        const toggle = $("toggle-password");
+
+        let busy = false;
+
+        function setBusy(next) {
+          busy = next;
+          submit.disabled = next;
+          cancel.disabled = next;
+          spinner.hidden = !next;
+          submitLabel.textContent = next ? "正在连接…" : "测试并连接";
+          form.setAttribute("aria-busy", String(next));
+        }
+
+        function showError(message) {
+          alertBox.textContent = message;
+          alertBox.hidden = false;
+          alertBox.classList.remove("is-in");
+          // 下一帧再挂类，让入场动画每次都重放。
+          requestAnimationFrame(() => alertBox.classList.add("is-in"));
+        }
+
+        function clearError() {
+          alertBox.hidden = true;
+          alertBox.textContent = "";
+        }
+
+        function fieldValue(id) {
+          return $(id).value.trim();
+        }
+
+        toggle.addEventListener("click", () => {
+          const shown = password.type === "text";
+          password.type = shown ? "password" : "text";
+          toggle.setAttribute("aria-pressed", String(!shown));
+          toggle.setAttribute("aria-label", shown ? "显示密码" : "隐藏密码");
+          password.focus({ preventScroll: true });
+        });
+
+        async function post(path, body) {
+          const response = await fetch(path, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-FMP-Token": token,
+            },
+            body: JSON.stringify(body || {}),
+          });
+          let data = {};
+          try {
+            data = await response.json();
+          } catch (_) {
+            /* 服务端没按约定回 JSON，下面用状态码兜底。 */
+          }
+          return { response, data };
+        }
+
+        function showDone(data) {
+          $("done-name").textContent = data.name || "WebDAV";
+          $("done-url").textContent = data.url || "";
+          $("card-form").hidden = true;
+          $("card-done").hidden = false;
+          document.title = "已连接 · FireflyMusic";
+          $("done-close").focus({ preventScroll: true });
+        }
+
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          if (busy) return;
+          clearError();
+
+          const url = fieldValue("url");
+          if (!/^https?:\/\/\S+$/i.test(url)) {
+            showError("服务器地址要以 http:// 或 https:// 开头。");
+            $("url").focus();
+            return;
+          }
+
+          setBusy(true);
+          try {
+            const { response, data } = await post("/api/connect", {
+              url,
+              username: fieldValue("username"),
+              password: $("password").value,
+              name: fieldValue("name"),
+            });
+
+            if (!response.ok || !data.ok) {
+              const reason =
+                data.message ||
+                (response.status === 403
+                  ? "这次连接已经失效，请回到 FireflyMusic 重新点一次 WebDAV。"
+                  : `连接失败（HTTP ${response.status}）。`);
+              showError(reason);
+              return;
+            }
+
+            showDone(data);
+          } catch (_) {
+            showError("连不上本机服务，FireflyMusic 可能已经关闭了。");
+          } finally {
+            setBusy(false);
+          }
+        });
+
+        async function bail() {
+          try {
+            await post("/api/cancel", {});
+          } catch (_) {
+            /* 服务已经关了也不用管。 */
+          }
+          closePage();
+        }
+
+        function closePage() {
+          window.close();
+          // 脚本没权限关窗口时（比如直接输地址打开），给一句提示。
+          setTimeout(() => {
+            if (document.hidden) return;
+            $("done-hint").hidden = false;
+            $("form-hint").hidden = false;
+          }, 350);
+        }
+
+        cancel.addEventListener("click", bail);
+        $("done-close").addEventListener("click", closePage);
+
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && !busy) {
+            event.preventDefault();
+            bail();
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

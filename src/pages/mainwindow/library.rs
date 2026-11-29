@@ -8,13 +8,23 @@
 //! 扫描在后台线程做（`cx.background_executor`），用 `generation` 代次丢弃过期结果，
 //! 避免切文件夹时慢扫描把旧结果写回来。
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use crate::{
     audio,
     services::covers,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
+        connect_to_webdav::{self, Outcome, Poll},
+        dialog::{
+            DialogHandle, dialog_description, dialog_footer, dialog_popup, dialog_title,
+            dialog_with,
+        },
         menu::{Menu, MenuItem, MenuState},
         now_playing::Track,
         theme::{UiTheme, primitives},
@@ -45,9 +55,8 @@ const TRACK_CARD_PADDING: f32 = 16.;
 const TRACK_COLUMN_GAP: f32 = 12.;
 /// 卡片最左侧的圆形播放按钮直径。
 const TRACK_PLAY_SIZE: f32 = 28.;
-/// 封面缩略图边长与圆角。
+/// 封面缩略图边长；圆角取 `primitives::COVER_RADIUS`（与浮动播放栏统一的 20px）。
 const TRACK_COVER_SIZE: f32 = 40.;
-const TRACK_COVER_RADIUS: f32 = 6.;
 /// 右对齐的固定列宽：专辑 / 操作（收藏）/ 时长 / 大小。
 const COL_ALBUM: f32 = 220.;
 const COL_ACTION: f32 = 56.;
@@ -93,6 +102,8 @@ pub struct LibraryState {
     pub files: Vec<AudioFile>,
     /// 每张歌曲卡片各自的右键菜单状态，与 `files` 同序。
     pub menus: Vec<Entity<MenuState>>,
+    /// 左栏每个文件夹的右键菜单状态，与 `folders` 同序。
+    pub folder_menus: Vec<Entity<MenuState>>,
     /// 是否正在扫描。
     pub scanning: bool,
     /// 扫描代次：每次换文件夹 / 追加文件夹都 +1，旧扫描结果据此丢弃。
@@ -123,7 +134,15 @@ fn update(cx: &mut App, f: impl FnOnce(&mut LibraryState)) {
 /// 渲染音乐库页。
 pub fn view(cx: &mut App) -> AnyElement {
     let theme = UiTheme::read(cx).clone();
-    let state = state(cx);
+    // 「添加来源」弹窗的句柄在这里落定：页面是无状态的，句柄只能挂在全局。
+    let _ = add_source_handle(cx);
+    let mut current = state(cx);
+    // 文件夹是运行时增删的：数量对不上就整体重建右键菜单（下标会挪位，不能增量补）。
+    if current.folder_menus.len() != current.folders.len() {
+        rebuild_folder_menus(cx);
+        current = state(cx);
+    }
+    let state = current;
     // 播放状态用来在列表里标出「正在放的那首」。
     let now = audio::list_mark(cx);
 
@@ -218,8 +237,8 @@ fn empty_state(theme: &UiTheme) -> AnyElement {
         .into_any_element()
 }
 
-/// 主操作按钮：选文件夹并入音乐库。
-fn add_folder_button(theme: &UiTheme) -> Button {
+/// 主操作按钮：打开「添加来源」弹窗。
+fn add_folder_button(theme: &UiTheme) -> AnyElement {
     let content = div()
         .flex()
         .items_center()
@@ -236,12 +255,17 @@ fn add_folder_button(theme: &UiTheme) -> Button {
                 .child("添加文件夹"),
         );
 
-    Button::new("library-add-folder")
-        .variant(ButtonVariant::Default)
-        .size(ButtonSize::Default)
-        .aria_label("添加文件夹")
-        .child(content)
-        .on_click(|_, _, cx| pick_folders(cx))
+    div()
+        .debug_selector(|| "library-add-folder".into())
+        .child(
+            Button::new("library-add-folder")
+                .variant(ButtonVariant::Default)
+                .size(ButtonSize::Default)
+                .aria_label("添加文件夹")
+                .child(content)
+                .on_click(|_, window, cx| open_add_source_dialog(window, cx)),
+        )
+        .into_any_element()
 }
 
 /// 已有文件夹时的主体：左栏文件夹切换 + 右栏歌曲列表。
@@ -269,7 +293,15 @@ fn folder_pane(state: &LibraryState, theme: &UiTheme) -> AnyElement {
         .folders
         .iter()
         .enumerate()
-        .map(|(index, path)| folder_row(index, path, state.selected, theme))
+        .map(|(index, path)| {
+            folder_row(
+                index,
+                path,
+                state.selected,
+                state.folder_menus.get(index),
+                theme,
+            )
+        })
         .collect();
 
     div()
@@ -310,15 +342,27 @@ fn folder_pane(state: &LibraryState, theme: &UiTheme) -> AnyElement {
         .into_any_element()
 }
 
-/// 单个文件夹条目：图标 + 名称，选中项用浅底高亮。
-fn folder_row(index: usize, path: &Path, selected: usize, theme: &UiTheme) -> AnyElement {
+/// 单个文件夹条目：图标 + 名称，选中项用浅底高亮；整行是右键菜单区域。
+fn folder_row(
+    index: usize,
+    path: &Path,
+    selected: usize,
+    menu: Option<&Entity<MenuState>>,
+    theme: &UiTheme,
+) -> AnyElement {
     let is_selected = index == selected;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
+    // 图标与文字同色：选中时亮一档，未选中是次要色。
+    let tint = if is_selected {
+        theme.colors.foreground
+    } else {
+        theme.colors.muted_foreground
+    };
 
-    div()
+    let row = div()
         .id(("library-folder", index))
         .h(px(FOLDER_ROW_HEIGHT))
         .flex_shrink_0()
@@ -328,11 +372,7 @@ fn folder_row(index: usize, path: &Path, selected: usize, theme: &UiTheme) -> An
         .gap(px(8.))
         .rounded(theme.radius.sm)
         .cursor_pointer()
-        .text_color(if is_selected {
-            theme.colors.foreground
-        } else {
-            theme.colors.muted_foreground
-        })
+        .text_color(tint)
         .when(is_selected, |el| el.bg(theme.colors.muted))
         .when(!is_selected, |el| {
             el.hover(|style| {
@@ -341,29 +381,96 @@ fn folder_row(index: usize, path: &Path, selected: usize, theme: &UiTheme) -> An
                     .text_color(theme.colors.foreground)
             })
         })
+        // 固定宽度的图标位：图标列和文字列各自对齐，长名字也挤不歪图标。
         .child(
-            lucide(if is_selected {
-                LucideIcon::FolderOpen
-            } else {
-                LucideIcon::Folder
-            })
-            .size(px(15.)),
+            div()
+                .size(px(18.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    lucide(if is_selected {
+                        LucideIcon::FolderOpen
+                    } else {
+                        LucideIcon::Folder
+                    })
+                    .size(px(15.))
+                    // 图标不吃继承色，得自己写一遍。
+                    .text_color(tint),
+                ),
         )
         .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_size(theme.text(13.))
+                .text_color(tint)
                 .child(name),
         )
-        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| select_folder(cx, index))
-        .into_any_element()
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| select_folder(cx, index));
+
+    match menu {
+        Some(menu) => Menu::new(menu, "文件夹操作")
+            .context_area(row)
+            .into_any_element(),
+        None => row.into_any_element(),
+    }
+}
+
+/// 文件夹的右键提示词：不同平台的文件管理器叫法不一样。
+const REVEAL_FOLDER_LABEL: &str = {
+    if cfg!(target_os = "macos") {
+        "在访达中显示此文件夹"
+    } else if cfg!(target_os = "windows") {
+        "在文件资源管理器中显示此文件夹"
+    } else {
+        "在文件管理器中显示此文件夹"
+    }
+};
+
+/// 左栏文件夹的右键菜单：切换到此文件夹 / 在系统文件管理器里显示 / 取消挂载。
+fn folder_menu_items(index: usize, path: &Path) -> Vec<MenuItem> {
+    let reveal = path.to_path_buf();
+    vec![
+        MenuItem::new("folder-switch", "切换到此文件夹")
+            .icon(LucideIcon::FolderOpen)
+            .on_click(move |_, _, cx| select_folder(cx, index)),
+        MenuItem::new("folder-reveal", REVEAL_FOLDER_LABEL)
+            .icon(LucideIcon::ExternalLink)
+            .on_click(move |_, _, _| reveal_folder_in_file_manager(&reveal)),
+        MenuItem::separator(),
+        MenuItem::new("folder-unmount", "取消挂载此文件夹")
+            .icon(LucideIcon::Unplug)
+            .on_click(move |_, _, cx| unmount_folder(cx, index)),
+    ]
+}
+
+/// 重建左栏每个文件夹的右键菜单。
+///
+/// 菜单项的回调捕获的是文件夹下标，增删文件夹之后下标会整体挪位，
+/// 所以不能「缺几个补几个」，只能整体重建。
+fn rebuild_folder_menus(cx: &mut App) {
+    let mut next = state(cx);
+    let menus = next
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let items = folder_menu_items(index, path);
+            cx.new(|cx| MenuState::new(items, cx))
+        })
+        .collect();
+    next.folder_menus = menus;
+    cx.set_global(next);
 }
 
 /// 左栏标题行右侧的小图标按钮：添加文件夹。
 fn add_folder_icon_button(theme: &UiTheme) -> AnyElement {
     div()
         .id("library-add-folder-mini")
+        .debug_selector(|| "library-add-folder-mini".into())
         .size(px(24.))
         .flex()
         .items_center()
@@ -376,7 +483,9 @@ fn add_folder_icon_button(theme: &UiTheme) -> AnyElement {
                 .size(px(14.))
                 .text_color(theme.colors.muted_foreground),
         )
-        .on_click(|_: &ClickEvent, _: &mut Window, cx: &mut App| pick_folders(cx))
+        .on_click(|_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            open_add_source_dialog(window, cx);
+        })
         .into_any_element()
 }
 
@@ -419,9 +528,7 @@ fn track_pane(
             .files
             .iter()
             .enumerate()
-            .map(|(index, file)| {
-                track_row(index, file, state.menus.get(index), theme, now, cx)
-            })
+            .map(|(index, file)| track_row(index, file, state.menus.get(index), theme, now, cx))
             .collect();
         div()
             .id("library-track-list")
@@ -551,17 +658,19 @@ fn track_row(
         Some(source) => div()
             .size(px(TRACK_COVER_SIZE))
             .flex_shrink_0()
-            .rounded(px(TRACK_COVER_RADIUS))
+            // 圆角钉死 20px：父容器裁切只是保底，图片本身也圆一遍才不漏直角。
+            .rounded(primitives::COVER_RADIUS)
             .overflow_hidden()
             .child(
                 primitives::image(source)
                     .size_full()
+                    .rounded(primitives::COVER_RADIUS)
                     .object_fit(ObjectFit::Cover),
             ),
         None => div()
             .size(px(TRACK_COVER_SIZE))
             .flex_shrink_0()
-            .rounded(px(TRACK_COVER_RADIUS))
+            .rounded(primitives::COVER_RADIUS)
             .bg(theme.colors.muted)
             .flex()
             .items_center()
@@ -755,6 +864,22 @@ fn track_menu_items(index: usize, file: &AudioFile) -> Vec<MenuItem> {
     ]
 }
 
+/// 在系统文件管理器里**打开**这个文件夹（进到目录里，而不是选中它）。
+fn reveal_folder_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
 /// 在系统文件管理器里选中这个文件。
 fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
@@ -809,6 +934,548 @@ fn play_from_library(cx: &mut App, index: usize) {
     audio::play(cx, queue, index);
 }
 
+// ---- 添加音乐来源 ----
+
+/// 来源卡片左侧图标方块的边长。
+const SOURCE_ICON_SIZE: f32 = 38.;
+/// 两张来源卡片之间的间距。
+const SOURCE_CARD_GAP: f32 = 8.;
+
+/// 「添加来源」弹窗的句柄。
+///
+/// 音乐库页是无状态函数（`view(cx)`），拿不到 `Window` 就挂不了弹窗：
+/// 页面里的按钮只负责把它打开，弹窗本体由主窗口 render 时渲染。
+#[derive(Clone)]
+struct AddSourceDialog(DialogHandle);
+
+impl Global for AddSourceDialog {}
+
+/// 取（必要时创建）弹窗句柄。全局只存一份，重渲染不会丢开关状态。
+pub(crate) fn add_source_handle(cx: &mut App) -> DialogHandle {
+    if let Some(state) = cx.try_global::<AddSourceDialog>() {
+        return state.0.clone();
+    }
+    let handle = DialogHandle::new(false);
+    cx.set_global(AddSourceDialog(handle.clone()));
+    handle
+}
+
+/// WebDAV 这一支走到哪一步。
+#[derive(Clone, PartialEq, Eq)]
+enum WebDavStep {
+    /// 还在选来源。
+    Choose,
+    /// 浏览器里正等着用户填表。
+    Waiting,
+    /// 验证通过。
+    Connected { name: String, url: String },
+    /// 连浏览器都没打开（起不了本机服务）。
+    Failed(String),
+}
+
+/// 登录流程的全局状态。
+///
+/// 弹窗内容是每帧重建的，「现在画哪一屏」「浏览器那边的会话」都得活在全局里，
+/// 否则一次重绘就把等待状态丢了。
+struct WebDavFlow {
+    step: RefCell<WebDavStep>,
+    session: RefCell<Option<Rc<connect_to_webdav::Session>>>,
+    url: RefCell<Option<String>>,
+}
+
+impl Global for WebDavFlow {}
+
+/// 取（必要时创建）登录状态。
+fn webdav_flow(cx: &mut App) -> &WebDavFlow {
+    if cx.try_global::<WebDavFlow>().is_none() {
+        cx.set_global(WebDavFlow {
+            step: RefCell::new(WebDavStep::Choose),
+            session: RefCell::new(None),
+            url: RefCell::new(None),
+        });
+    }
+    cx.global::<WebDavFlow>()
+}
+
+fn webdav_step(cx: &App) -> WebDavStep {
+    cx.try_global::<WebDavFlow>()
+        .map(|flow| flow.step.borrow().clone())
+        .unwrap_or(WebDavStep::Choose)
+}
+
+fn set_webdav_step(cx: &mut App, step: WebDavStep) {
+    {
+        let flow = webdav_flow(cx);
+        *flow.step.borrow_mut() = step;
+    }
+    cx.refresh_windows();
+}
+
+/// 页面在浏览器里的地址，用来显示和「重新打开浏览器」。
+fn webdav_url(cx: &App) -> Option<String> {
+    cx.try_global::<WebDavFlow>()
+        .and_then(|flow| flow.url.borrow().clone())
+}
+
+/// 打开「添加来源」弹窗。每次打开都回到第一屏，不带上一次的残留状态。
+fn open_add_source_dialog(window: &mut Window, cx: &mut App) {
+    {
+        let flow = webdav_flow(cx);
+        // 上一个会话先收掉，端口和线程都不留。
+        flow.session.borrow_mut().take();
+        flow.url.borrow_mut().take();
+        *flow.step.borrow_mut() = WebDavStep::Choose;
+    }
+    add_source_handle(cx).open(window, cx);
+}
+
+/// 点「WebDAV」：起本机服务 → 拉起浏览器 → 界面切到等待。
+fn start_webdav_login(cx: &mut App) {
+    // 测试里不真开端口、不真弹浏览器；只验证界面切到了等待那一屏。
+    if cfg!(test) {
+        set_webdav_step(cx, WebDavStep::Waiting);
+        return;
+    }
+
+    let session = match connect_to_webdav::start() {
+        Ok(session) => Rc::new(session),
+        Err(error) => {
+            set_webdav_step(
+                cx,
+                WebDavStep::Failed(format!("没能启动本机登录服务：{error}")),
+            );
+            return;
+        }
+    };
+
+    let url = session.url();
+    connect_to_webdav::open_in_browser(&url);
+
+    {
+        let flow = webdav_flow(cx);
+        *flow.session.borrow_mut() = Some(session.clone());
+        *flow.url.borrow_mut() = Some(url);
+    }
+    set_webdav_step(cx, WebDavStep::Waiting);
+    watch_webdav(cx, session);
+}
+
+/// 每 200ms 问一次浏览器那边的结果，直到有结论或会话被关掉。
+fn watch_webdav(cx: &mut App, session: Rc<connect_to_webdav::Session>) {
+    cx.spawn(async move |cx| {
+        loop {
+            match session.poll() {
+                Poll::Outcome(outcome) => {
+                    cx.update(|cx| settle_webdav(cx, outcome));
+                    return;
+                }
+                Poll::Closed => {
+                    cx.update(|cx| {
+                        // 用户点了「取消」时界面已经不是等待态，这里别再报错。
+                        if webdav_step(cx) == WebDavStep::Waiting {
+                            set_webdav_step(
+                                cx,
+                                WebDavStep::Failed("本机登录服务已经关闭，请重试。".into()),
+                            );
+                        }
+                    });
+                    return;
+                }
+                Poll::Pending => {}
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+        }
+    })
+    .detach();
+}
+
+/// 浏览器给了结论：落到对应的那一屏。
+fn settle_webdav(cx: &mut App, outcome: Outcome) {
+    if webdav_step(cx) != WebDavStep::Waiting {
+        return;
+    }
+
+    if let Some(flow) = cx.try_global::<WebDavFlow>() {
+        // 流程结束，监听线程跟着 Session 一起走。
+        flow.session.borrow_mut().take();
+    }
+
+    let step = match outcome {
+        Outcome::Connected { name, url } => WebDavStep::Connected { name, url },
+        Outcome::Failed(message) => WebDavStep::Failed(message),
+        // 用户在页面上取消了：退回第一屏，让它重新选。
+        Outcome::Cancelled => WebDavStep::Choose,
+    };
+    set_webdav_step(cx, step);
+}
+
+/// 放弃这次登录：关掉本机服务，回到第一屏。
+fn cancel_webdav(cx: &mut App) {
+    if let Some(flow) = cx.try_global::<WebDavFlow>() {
+        flow.session.borrow_mut().take();
+        *flow.step.borrow_mut() = WebDavStep::Choose;
+    }
+    cx.refresh_windows();
+}
+
+/// 添加音乐来源的弹窗：先选来源，再走各自的接入流程。
+///
+/// 挂在主窗口最外层，和音量警告同一层。「本地文件夹」拉起系统目录选择器；
+/// 「WebDAV」起本机登录服务，把表单交给浏览器。
+pub fn add_source_dialog(window: &mut Window, cx: &mut App) -> AnyElement {
+    let handle = add_source_handle(cx);
+    let builder = handle.clone();
+
+    dialog_with(
+        "add-source",
+        &handle,
+        move |_window, cx| {
+            let theme = UiTheme::read(cx).clone();
+            match webdav_step(cx) {
+                WebDavStep::Choose => choose_source_popup(&theme, cx),
+                WebDavStep::Waiting => webdav_waiting_popup(&theme, cx),
+                WebDavStep::Connected { name, url } => {
+                    webdav_done_popup(&theme, &name, &url, cx, &builder)
+                }
+                WebDavStep::Failed(message) => webdav_failed_popup(&message, cx, &builder),
+            }
+            .into_any_element()
+        },
+        window,
+        cx,
+    )
+    .into_any_element()
+}
+
+/// 第一屏：两张来源卡片。
+fn choose_source_popup(theme: &UiTheme, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
+    dialog_popup("add-source-popup", "添加音乐来源", cx)
+        .debug_selector(|| "add-source-popup".into())
+        .max_w(px(420.))
+        .child(dialog_title("add-source-title", cx).child("添加音乐来源"))
+        .child(
+            dialog_description("add-source-desc", cx)
+                .child("先选择音乐资源的来源，再添加具体的文件夹。"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SOURCE_CARD_GAP))
+                .child(source_card(
+                    "add-source-local",
+                    theme,
+                    LucideIcon::Folder,
+                    "本地文件夹",
+                    "从本地电脑文件夹中添加音乐资源",
+                    move |_, window, cx| {
+                        cancel_source_dialog(window, cx);
+                        // 目录面板要等弹窗让出焦点之后再开，
+                        // 否则会被弹窗收尾时的焦点恢复抢走。
+                        cx.defer(|cx| pick_folders(cx));
+                    },
+                ))
+                .child(source_card(
+                    "add-source-webdav",
+                    theme,
+                    LucideIcon::Server,
+                    "WebDAV",
+                    "从 WebDAV 服务器中添加音乐资源",
+                    |_, _, cx| start_webdav_login(cx),
+                )),
+        )
+        .child(
+            dialog_footer(cx).child(
+                div().debug_selector(|| "add-source-cancel".into()).child(
+                    Button::new("add-source-cancel")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .child("取消")
+                        .on_click(move |_, window, cx| cancel_source_dialog(window, cx)),
+                ),
+            ),
+        )
+}
+
+/// 关掉弹窗，顺手把 WebDAV 会话收干净（下次打开从第一屏开始）。
+fn cancel_source_dialog(window: &mut Window, cx: &mut App) {
+    cancel_webdav(cx);
+    add_source_handle(cx).close(window, cx);
+}
+
+/// 第二屏：浏览器里正在填表，这里只留一句提示和地址。
+fn webdav_waiting_popup(theme: &UiTheme, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let address = webdav_url(cx);
+
+    dialog_popup("add-source-popup", "请在浏览器中完成操作", cx)
+        .debug_selector(|| "add-source-popup".into())
+        .max_w(px(420.))
+        .child(dialog_title("add-source-title", cx).child("请在浏览器中完成操作"))
+        .child(
+            dialog_description("add-source-desc", cx)
+                .child("已拉起 webdav 连接前端服务器，将自动打开浏览器，请在浏览器中完成操作。"),
+        )
+        .child(
+            div()
+                .debug_selector(|| "add-source-waiting".into())
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(theme.radius.sm)
+                .border_1()
+                .border_color(theme.colors.border)
+                .bg(theme.colors.muted)
+                .child(
+                    lucide(LucideIcon::LoaderCircle)
+                        .size(px(15.))
+                        .text_color(theme.colors.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.colors.popover_foreground)
+                                .child("等待浏览器返回…"),
+                        )
+                        .when_some(address, |column, url| {
+                            column.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.colors.muted_foreground)
+                                    .child(url),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            dialog_footer(cx)
+                .child(
+                    div().debug_selector(|| "add-source-reopen".into()).child(
+                        Button::new("add-source-reopen")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child("重新打开浏览器")
+                            .on_click(|_, _, cx| {
+                                if let Some(url) = webdav_url(cx) {
+                                    connect_to_webdav::open_in_browser(&url);
+                                }
+                            }),
+                    ),
+                )
+                .child(
+                    div().debug_selector(|| "add-source-cancel".into()).child(
+                        Button::new("add-source-cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .child("取消")
+                            .on_click(move |_, window, cx| {
+                                cancel_source_dialog(window, cx);
+                            }),
+                    ),
+                ),
+        )
+}
+
+/// 第三屏：连上了。
+fn webdav_done_popup(
+    theme: &UiTheme,
+    name: &str,
+    url: &str,
+    cx: &mut App,
+    handle: &DialogHandle,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let done = handle.clone();
+
+    dialog_popup("add-source-popup", "WebDAV 已连接", cx)
+        .debug_selector(|| "add-source-popup".into())
+        .max_w(px(420.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(
+                    lucide(LucideIcon::CircleCheck)
+                        .size(px(17.))
+                        .text_color(theme.colors.success),
+                )
+                .child(dialog_title("add-source-title", cx).child("WebDAV 已连接")),
+        )
+        .child(
+            dialog_description("add-source-desc", cx).child(format!(
+                "{name} 连接成功。曲目抓取接入之后，就能在音乐库里浏览服务器上的音乐。"
+            )),
+        )
+        .child(
+            div()
+                .debug_selector(|| "add-source-connected".into())
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(theme.radius.sm)
+                .border_1()
+                .border_color(theme.colors.border)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.colors.muted_foreground)
+                        .child("服务器地址"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.colors.popover_foreground)
+                        .child(url.to_string()),
+                ),
+        )
+        .child(
+            dialog_footer(cx).child(
+                Button::new("add-source-done")
+                    .variant(ButtonVariant::Default)
+                    .size(ButtonSize::Sm)
+                    .child("完成")
+                    .on_click(move |_, window, cx| {
+                        cancel_webdav(cx);
+                        done.close(window, cx);
+                    }),
+            ),
+        )
+}
+
+/// 第四屏：没成。
+fn webdav_failed_popup(
+    message: &str,
+    cx: &mut App,
+    handle: &DialogHandle,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let close = handle.clone();
+
+    dialog_popup("add-source-popup", "连接失败", cx)
+        .debug_selector(|| "add-source-popup".into())
+        .max_w(px(420.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(
+                    lucide(LucideIcon::TriangleAlert)
+                        .size(px(17.))
+                        .text_color(UiTheme::read(cx).colors.destructive),
+                )
+                .child(dialog_title("add-source-title", cx).child("连接失败")),
+        )
+        .child(dialog_description("add-source-desc", cx).child(message.to_string()))
+        .child(
+            dialog_footer(cx)
+                .child(
+                    Button::new("add-source-back")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .child("重新选择")
+                        .on_click(|_, _, cx| cancel_webdav(cx)),
+                )
+                .child(
+                    Button::new("add-source-cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .child("关闭")
+                        .on_click(move |_, window, cx| {
+                            cancel_webdav(cx);
+                            close.close(window, cx);
+                        }),
+                ),
+        )
+}
+
+/// 来源卡片的共同骨架：图标方块 + 标题 + 说明。
+fn source_card_shell(
+    id: &'static str,
+    theme: &UiTheme,
+    icon: LucideIcon,
+    title: &'static str,
+    description: &'static str,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string().into())
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(theme.radius.md)
+        .border_1()
+        .border_color(theme.colors.border)
+        .child(
+            div()
+                .size(px(SOURCE_ICON_SIZE))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius.sm)
+                .bg(theme.colors.muted)
+                .child(
+                    lucide(icon)
+                        .size(px(18.))
+                        .text_color(theme.colors.muted_foreground),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.colors.popover_foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(theme.colors.muted_foreground)
+                        .child(description),
+                ),
+        )
+}
+
+/// 已经接通的来源：整块可点，悬停时抬成 accent。
+fn source_card(
+    id: &'static str,
+    theme: &UiTheme,
+    icon: LucideIcon,
+    title: &'static str,
+    description: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let accent = theme.colors.accent;
+    let ring = theme.colors.ring;
+    source_card_shell(id, theme, icon, title, description)
+        .cursor_pointer()
+        .hover(move |style| style.bg(accent).border_color(ring))
+        .on_click(on_click)
+        .into_any_element()
+}
+
 /// 弹系统目录对话框，把选中的文件夹并入音乐库，并切到新加的那个。
 fn pick_folders(cx: &mut App) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -836,7 +1503,13 @@ fn pick_folders(cx: &mut App) {
             });
         });
         if let Some(index) = index {
-            cx.update(|cx| scan(cx, index));
+            cx.update(|cx| {
+                // 文件夹列表变了，先补齐左栏右键菜单再扫描。
+                rebuild_folder_menus(cx);
+                scan(cx, index);
+                // 挂载关系写进配置文件，下次启动直接恢复。
+                crate::services::config::touch(cx);
+            });
         }
     })
     .detach();
@@ -852,8 +1525,63 @@ fn select_folder(cx: &mut App, index: usize) {
         }
     });
     if changed {
+        // 记住切到的是哪一栏，下次启动直接落在同一栏。
+        crate::services::config::touch(cx);
         scan(cx, index);
     }
+}
+
+/// 取消挂载：把这个文件夹从音乐库里摘掉，**不动磁盘上的任何文件**。
+fn unmount_folder(cx: &mut App, index: usize) {
+    let mut unmounted = false;
+    update(cx, |state| {
+        if index >= state.folders.len() {
+            return;
+        }
+        state.folders.remove(index);
+        // 选中项的落点：删掉的是选中的那栏就顺位接上下一个（没有就退到最后一个），
+        // 删的是它前面的那栏就整体前移一位。
+        if state.selected > index {
+            state.selected -= 1;
+        } else if state.selected >= state.folders.len() {
+            state.selected = state.folders.len().saturating_sub(1);
+        }
+        // 列表里剩下的是被摘掉那栏的歌，先清空；代次 +1 让还在跑的扫描作废。
+        state.files.clear();
+        state.menus.clear();
+        state.scanning = false;
+        state.generation += 1;
+        unmounted = true;
+    });
+    if !unmounted {
+        return;
+    }
+
+    rebuild_folder_menus(cx);
+    // 摘掉之后就写盘：下次启动不该还挂着它。
+    crate::services::config::touch(cx);
+    if state(cx).folders.is_empty() {
+        // 全摘光了：回到「还没有音乐哦」的空状态。
+        cx.refresh_windows();
+        return;
+    }
+    scan(cx, state(cx).selected);
+}
+
+/// 启动时把配置文件里挂载过的文件夹装回去，并扫描选中那一栏。
+///
+/// 在 [`crate::services::config::init`] 之后调用：没存过东西就什么都不做，
+/// 音乐库停在「还没有音乐哦」的空状态。
+pub(crate) fn restore(cx: &mut App, saved: &crate::services::config::Library) {
+    if saved.folders.is_empty() {
+        return;
+    }
+    update(cx, |state| {
+        state.folders = saved.folders.clone();
+        state.selected = saved.selected.min(state.folders.len().saturating_sub(1));
+    });
+    rebuild_folder_menus(cx);
+    scan(cx, state(cx).selected);
 }
 
 /// 扫描指定文件夹：先清空并标记扫描中，再在后台线程遍历目录。
@@ -1013,6 +1741,115 @@ fn size_label(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    /// 音乐库页 + 「添加来源」弹窗，按主窗口里的方式叠在一起。
+    struct AddSourceProbe;
+
+    impl gpui_kit::Render for AddSourceProbe {
+        fn render(
+            &mut self,
+            window: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(view(cx))
+                .child(add_source_dialog(window, cx))
+        }
+    }
+
+    /// 点空状态里的「添加文件夹」：不再直接开系统面板，而是先弹来源选择框。
+    #[gpui_kit::test]
+    fn add_folder_button_opens_the_source_dialog(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            update(cx, |state| {
+                state.folders.clear();
+                state.files.clear();
+                state.selected = 0;
+            });
+        });
+
+        let (_, visual) = cx.add_window_view(|_, _| AddSourceProbe);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let button = visual
+            .debug_bounds("library-add-folder")
+            .expect("空状态里应该有添加入口");
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+
+        assert!(
+            visual.update(|_, cx| add_source_handle(cx).is_open()),
+            "点「添加文件夹」应该先弹出来源选择框"
+        );
+
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            visual.debug_bounds("add-source-local").is_some(),
+            "弹窗里应该有「本地文件夹」卡片"
+        );
+        assert!(
+            visual.debug_bounds("add-source-webdav").is_some(),
+            "弹窗里应该有「WebDAV」卡片"
+        );
+    }
+
+    /// 点 WebDAV：弹窗不关，换成「请在浏览器中完成操作」，取消能收掉。
+    #[gpui_kit::test]
+    fn webdav_card_switches_to_the_browser_prompt(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            update(cx, |state| {
+                state.folders.clear();
+                state.files.clear();
+                state.selected = 0;
+            });
+        });
+
+        let (_, visual) = cx.add_window_view(|_, _| AddSourceProbe);
+        visual.update(|window, cx| {
+            let handle = add_source_handle(cx);
+            handle.open(window, cx);
+            window.draw(cx).clear(cx);
+        });
+
+        let webdav = visual
+            .debug_bounds("add-source-webdav")
+            .expect("WebDAV 卡片应该画出来");
+        visual.simulate_click(webdav.center(), Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(
+            visual.update(|_, cx| add_source_handle(cx).is_open()),
+            "点 WebDAV 不该关掉弹窗"
+        );
+        assert!(
+            visual.debug_bounds("add-source-waiting").is_some(),
+            "应该切到「请在浏览器中完成操作」那一屏"
+        );
+        assert!(
+            visual.debug_bounds("add-source-webdav").is_none(),
+            "等待期间来源卡片应该让位给提示"
+        );
+
+        let cancel = visual
+            .debug_bounds("add-source-cancel")
+            .expect("取消按钮应该画出来");
+        visual.simulate_click(cancel.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            !visual.update(|_, cx| add_source_handle(cx).is_open()),
+            "点取消应该关掉弹窗"
+        );
+    }
+
     /// 端到端：点某首的播放按钮 → 队列进引擎 → 真的起播 → 再点一次变暂停。
     ///
     /// 用系统自带的 aiff 当素材，省得造文件；没有音频设备的环境直接跳过。
@@ -1104,5 +1941,121 @@ mod tests {
         assert_eq!(titles, ["a", "b"]);
         assert_eq!(files[0].extension, "mp3");
         assert_eq!(files[1].size, 5);
+    }
+
+    /// 渲染一遍左栏（两个文件夹）：右键菜单在渲染路径上补齐，绘制期间不炸。
+    #[gpui_kit::test]
+    fn folder_pane_renders_with_its_context_menus(cx: &mut gpui_kit::TestAppContext) {
+        struct Probe;
+        impl gpui_kit::Render for Probe {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                super::view(cx)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            update(cx, |state| {
+                state.folders = vec!["/music/a".into(), "/music/b".into()];
+                state.selected = 0;
+            });
+        });
+
+        let (_, visual) = cx.add_window_view(|_, _| Probe);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        cx.update(|cx| {
+            let now = state(cx);
+            assert_eq!(now.folder_menus.len(), 2, "渲染时应顺手把右键菜单补齐");
+            assert_eq!(now.selected, 0, "渲染不该改动选中项");
+        });
+    }
+
+    /// 三个文件夹；`selected` 是当前选中那一栏。用它们当取消挂载的测试素材。
+    fn three_folders(cx: &mut gpui_kit::TestAppContext, selected: usize) {
+        cx.update(|cx| {
+            update(cx, |state| {
+                state.folders = vec!["/music/a".into(), "/music/b".into(), "/music/c".into()];
+                state.selected = selected;
+            });
+            rebuild_folder_menus(cx);
+        });
+    }
+
+    /// 取消挂载选中的那栏：选中顺位接上下一个文件夹，菜单跟着重建。
+    #[gpui_kit::test]
+    fn unmount_hands_the_selection_to_the_next_folder(cx: &mut gpui_kit::TestAppContext) {
+        three_folders(cx, 1);
+        cx.update(|cx| unmount_folder(cx, 1));
+
+        cx.update(|cx| {
+            let now = state(cx);
+            assert_eq!(
+                now.folders,
+                vec![PathBuf::from("/music/a"), PathBuf::from("/music/c")],
+                "只摘掉被取消挂载的那一个"
+            );
+            assert_eq!(now.selected, 1, "选中应顺位落到原位置的下一个文件夹");
+            assert_eq!(
+                now.folder_menus.len(),
+                now.folders.len(),
+                "菜单数量必须跟文件夹数量一致，否则下标会错位"
+            );
+        });
+    }
+
+    /// 取消挂载的是最后一个、而且正被选中：选中退回前一个。
+    #[gpui_kit::test]
+    fn unmounting_the_selected_tail_falls_back(cx: &mut gpui_kit::TestAppContext) {
+        three_folders(cx, 2);
+        cx.update(|cx| unmount_folder(cx, 2));
+
+        cx.update(|cx| {
+            let now = state(cx);
+            assert_eq!(now.selected, 1, "没有下一个了就退回最后一个");
+            assert_eq!(now.folders.len(), 2);
+        });
+    }
+
+    /// 取消挂载选中项**前面**的文件夹：选中整体前移一位，指向的还是同一个文件夹。
+    #[gpui_kit::test]
+    fn unmounting_an_earlier_folder_keeps_the_same_folder_selected(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        three_folders(cx, 2);
+        cx.update(|cx| unmount_folder(cx, 0));
+
+        cx.update(|cx| {
+            let now = state(cx);
+            assert_eq!(now.selected, 1);
+            assert_eq!(
+                now.folders.get(now.selected),
+                Some(&PathBuf::from("/music/c")),
+                "选中的文件夹不该因为摘掉别人而变化"
+            );
+        });
+    }
+
+    /// 全摘光：回到空状态（左栏和列表都不再有内容）。
+    #[gpui_kit::test]
+    fn unmounting_every_folder_returns_to_the_empty_state(cx: &mut gpui_kit::TestAppContext) {
+        three_folders(cx, 0);
+        for _ in 0..3 {
+            cx.update(|cx| unmount_folder(cx, 0));
+        }
+
+        cx.update(|cx| {
+            let now = state(cx);
+            assert!(now.folders.is_empty(), "全部摘掉后应该没有文件夹了");
+            assert_eq!(now.selected, 0);
+            assert!(now.files.is_empty());
+            assert!(now.folder_menus.is_empty(), "文件夹没了，菜单也不该留着");
+        });
     }
 }

@@ -7,16 +7,22 @@ edition = "2024"
 web-time = "1.1"
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
 gpui-icons = "=0.7.0"
-gpui-kit = { version = "=0.10.0", default-features = false, features = ["component"] }
+gpui-kit = { version = "=0.10.0", default-features = false, features = ["component", "test-support"] }
 # 原生系统托盘：菜单用 gpui 的 MenuItem + Action，与项目共用 gpui-pre 0.3 类型。
 gpui-tray = { version = "=0.3.0", default-features = false, features = [
     "gpui-kit",
     "menu-state",
 ] }
 ureq = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rodio = { version = "0.21", features = ["symphonia-aiff", "symphonia-alac"] }
 lofty = "0.25.5"
+# 桌面歌词要拿到原生窗口句柄，才能把它压到桌面层（gpui 没有这档配置）。
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.10.0", default-features = false, features = ["component", "test-support"] }

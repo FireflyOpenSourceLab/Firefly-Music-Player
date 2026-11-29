@@ -120,11 +120,7 @@ impl CoverView {
         let image = ImageFormat::from_mime_type(&cover.mime).map(|format| {
             ImageSource::from(Arc::new(Image::from_bytes(format, cover.bytes.clone())))
         });
-        Self {
-            cover,
-            name,
-            image,
-        }
+        Self { cover, name, image }
     }
 
     /// 给用户看的「名字 · 大小」。
@@ -170,9 +166,8 @@ pub fn init(window: &mut Window, cx: &mut App) {
 /// 用某个文件的现有信息填充表单并打开弹窗。
 pub fn open(window: &mut Window, cx: &mut App, file: &AudioFile) {
     // 先把需要的句柄克隆出来，避免全局借用与 `cx` 的可变借用冲突。
-    let Some((handle, file_slot, fields, cover, cover_dirty, status, pending)) = cx
-        .try_global::<MetadataEditor>()
-        .map(|editor| {
+    let Some((handle, file_slot, fields, cover, cover_dirty, status, pending)) =
+        cx.try_global::<MetadataEditor>().map(|editor| {
             (
                 editor.handle.clone(),
                 editor.file.clone(),
@@ -893,11 +888,19 @@ mod tests {
             cx.debug_bounds("metadata-cover-filled").is_some(),
             "选好图后应显示预览"
         );
-        assert_eq!(tags::read_cover(&path), None, "点保存之前文件里还不该有封面");
+        assert_eq!(
+            tags::read_cover(&path),
+            None,
+            "点保存之前文件里还不该有封面"
+        );
 
         cx.update(|window, cx| assert!(save(window, cx), "保存应成功"));
         let written = tags::read_cover(&path).expect("保存后文件里应有封面");
-        assert_eq!(written.bytes, tags::TINY_PNG.to_vec(), "写进去的应是刚选的那张图");
+        assert_eq!(
+            written.bytes,
+            tags::TINY_PNG.to_vec(),
+            "写进去的应是刚选的那张图"
+        );
 
         // 重新打开：预览来自文件，而不是内存里剩下的状态。
         cx.update(|window, cx| open(window, cx, &file));

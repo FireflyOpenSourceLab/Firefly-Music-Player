@@ -535,11 +535,7 @@ impl LyricsEditorView {
             }
         };
 
-        let Some(lyric) = track
-            .lyric
-            .clone()
-            .filter(|lyric| !lyric.trim().is_empty())
-        else {
+        let Some(lyric) = track.lyric.clone().filter(|lyric| !lyric.trim().is_empty()) else {
             self.set_status(format!("{} 没有提供这首歌的歌词", track.provider), cx);
             return;
         };
@@ -612,7 +608,10 @@ impl LyricsEditorView {
                                     .on_click(move |_, window, cx| {
                                         cancel_handle.close(window, cx);
                                         cancel_this.update(cx, |view, cx| {
-                                            view.set_status("已取消，也可以从「文件 → 导入文件…」拿歌词", cx)
+                                            view.set_status(
+                                                "已取消，也可以从「文件 → 导入文件…」拿歌词",
+                                                cx,
+                                            )
                                         });
                                     }),
                             )
@@ -623,9 +622,8 @@ impl LyricsEditorView {
                                     .child("从音源下载歌词")
                                     .on_click(move |_, window, cx| {
                                         download_handle.close(window, cx);
-                                        download_this.update(cx, |view, cx| {
-                                            view.download_lyric(window, cx)
-                                        });
+                                        download_this
+                                            .update(cx, |view, cx| view.download_lyric(window, cx));
                                     }),
                             )
                             .child(
@@ -1174,18 +1172,15 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_song_without_lyrics_asks_where_they_should_come_from(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn a_song_without_lyrics_asks_where_they_should_come_from(cx: &mut gpui_kit::TestAppContext) {
         cx.update(crate::ui::theme::init);
         let song = Song {
             path: PathBuf::from("/definitely/not/here.mp3"),
             title: "晴天".into(),
             artist: Some("周杰伦".into()),
         };
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            LyricsEditorView::new(window, cx, Some(song))
-        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| LyricsEditorView::new(window, cx, Some(song)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         assert!(
@@ -1233,9 +1228,8 @@ mod tests {
             title: "已带歌词".into(),
             artist: None,
         };
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            LyricsEditorView::new(window, cx, Some(song))
-        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| LyricsEditorView::new(window, cx, Some(song)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         let (rows, open) = cx.update(|_, cx| {

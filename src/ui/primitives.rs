@@ -464,6 +464,13 @@ pub fn image_id(source: &ImageSource) -> gpui_kit::ElementId {
     gpui_kit::ElementId::NamedInteger("gpuicn-image".into(), hasher.finish())
 }
 
+/// 封面图的统一圆角：**钉死 20px**。
+///
+/// 设计稿的硬性要求，所以不挂在 `theme.radius` 上，也不按图片尺寸缩放：
+/// 两处封面（浮动播放栏 45px、音乐库列表 40px）都直接取这个常量，
+/// 改一处两处一起变，不会再各写一个半径。
+pub const COVER_RADIUS: Pixels = px(20.);
+
 /// An image inside a rounded frame. GPUI clips children to rectangles, so the
 /// frame rounds itself and the image rounds to the frame's inner radius; the
 /// image fills the frame's box and never sizes the frame from its aspect ratio.

@@ -76,9 +76,7 @@ pub fn request(cx: &mut App, path: &Path) {
         if covers.entries.contains_key(path) {
             return;
         }
-        covers
-            .entries
-            .insert(path.to_path_buf(), Entry::Pending);
+        covers.entries.insert(path.to_path_buf(), Entry::Pending);
         covers.queue.push_back(path.to_path_buf());
         // 已经有任务在跑的话，它下一批就会把这条捡走。
         let start = !covers.working;
@@ -183,7 +181,9 @@ fn store(cx: &mut App, results: Vec<(PathBuf, Option<tags::Cover>)>) {
 ///
 /// MIME 不可信（有的是空串、有的写错），所以先按内容猜一遍，猜不出来再信标签。
 fn source_for(cover: &tags::Cover) -> Option<ImageSource> {
-    let mime = tags::sniff_cover_mime(&cover.bytes).unwrap_or(cover.mime.as_str());
+    // 只认从字节里嗅出来的真实格式。标签里的 MIME 经常是空的或抄错的
+    //（ID3 上尤其常见），拿它兜底会把一堆根本解不了的字节送进渲染层。
+    let mime = tags::sniff_cover_mime(&cover.bytes)?;
     let format = ImageFormat::from_mime_type(mime)?;
     Some(ImageSource::from(Arc::new(Image::from_bytes(
         format,
@@ -212,10 +212,7 @@ mod tests {
             bytes: TINY_PNG.to_vec(),
             mime: "image/jpeg".into(),
         };
-        assert!(
-            source_for(&wrong).is_some(),
-            "标签写错了也不该挡住显示"
-        );
+        assert!(source_for(&wrong).is_some(), "标签写错了也不该挡住显示");
 
         let junk = tags::Cover {
             bytes: b"not an image".to_vec(),

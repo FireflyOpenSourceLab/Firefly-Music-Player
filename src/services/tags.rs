@@ -489,7 +489,10 @@ mod tests {
         let lyric = "[00:01.00]第一句\n[00:02.00]第二句\n";
         write_lyric(&path, lyric).expect("写内嵌歌词");
 
-        let tagged = Probe::open(&path).expect("重新打开").read().expect("读文件");
+        let tagged = Probe::open(&path)
+            .expect("重新打开")
+            .read()
+            .expect("读文件");
         let tag = tagged
             .primary_tag()
             .or_else(|| tagged.first_tag())
@@ -503,7 +506,10 @@ mod tests {
 
         // 传空串等于把这条标签删掉。
         write_lyric(&path, "").expect("清空内嵌歌词");
-        let tagged = Probe::open(&path).expect("重新打开").read().expect("读文件");
+        let tagged = Probe::open(&path)
+            .expect("重新打开")
+            .read()
+            .expect("读文件");
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
         assert_eq!(
             tag.and_then(|tag| tag
@@ -571,7 +577,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_duration_from_the_container() {        let path = fixture("tags-duration.wav");
+    fn reads_duration_from_the_container() {
+        let path = fixture("tags-duration.wav");
         let seconds = duration_seconds(&path).expect("wav 头里就有总时长");
         assert!((seconds - 0.1).abs() < 0.02, "应约 0.1 秒：{seconds}");
     }

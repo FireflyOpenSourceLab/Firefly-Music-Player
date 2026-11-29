@@ -5,6 +5,7 @@ mod pages;
 mod services;
 mod tray_menu;
 mod ui;
+mod zz_preview;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,11 +18,11 @@ use gpui_kit::base::{Align, DialogHandle, ElementExt as _, Placement, Positioner
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity,
-    Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ObjectFit, ParentElement as _, Pixels, Render, Rgba, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Window, WindowDecorations, WindowOptions, deferred, div, point,
-    prelude::FluentBuilder as _, px, relative, rgb, rgba, size,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Render, Rgba,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowDecorations,
+    WindowOptions, deferred, div, point, prelude::FluentBuilder as _, px, relative, rgb, rgba,
+    size,
 };
 use ui::{
     app::{AppConfig, run},
@@ -52,7 +53,7 @@ const FLOAT_BAR_INSET_BOTTOM: f32 = 12.;
 // ---- 浮动栏内部（Figma「主窗口内歌词控件」）----
 /// 栏身底色（近黑），与设计稿一致。
 const FLOAT_BAR_BG: u32 = 0x0018_181B;
-/// 封面的边长（圆形）。
+/// 封面的边长；圆角见 [`primitives::COVER_RADIUS`]（两处封面统一 20px）。
 const COVER_SIZE: f32 = 45.;
 /// 封面左侧留白（设计稿 19px）。
 const FLOAT_BAR_PAD_LEFT: f32 = 19.;
@@ -170,9 +171,20 @@ impl LyricSwap {
         self.generation += 1;
         true
     }
+
+    /// 丢掉全部状态：没有曲目时浮动栏不画歌词，留着旧行只会在下次开播时滑一屏空话。
+    fn clear(&mut self) {
+        self.track.clear();
+        self.current.clear();
+        self.previous.clear();
+    }
 }
 
 fn main() {
+    if std::env::var("FIREFLY_PREVIEW").is_ok() {
+        zz_preview::run();
+        return;
+    }
     // Opens the window with the Lucide icons, the HarmonyOS Sans fonts and the
     // theme pair from assets/theme.css; `gpuicn theme set` changes the base
     // color, radius and appearance.
@@ -196,7 +208,13 @@ fn main() {
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             }),
-        |window, cx| Player::new(window, cx),
+        |window, cx| {
+            let player = Player::new(window, cx);
+            // 桌面常驻歌词：主窗口建好之后再开，避免在开窗过程中重入开窗。
+            // 它是常驻的，用户关不掉，也不会抢焦点。
+            cx.defer(|cx| pages::desktop_lyrics::open(cx));
+            player
+        },
     );
 }
 
@@ -264,7 +282,8 @@ impl Destination {
     /// 该导航项对应的页面内容。
     ///
     /// 六个内容页放在 `pages::mainwindow` 下，各自的 `view` 返回页面元素；
-    /// 设置页还没做，先用同一套占位骨架。
+    /// 设置是独立窗口（`pages::settings`），这里的占位只是兜底——正常路径下
+    /// [`Player::go_to`] 不会把 `active` 切到它。
     fn page(self, cx: &mut App) -> AnyElement {
         use pages::mainwindow as mw;
 
@@ -275,7 +294,12 @@ impl Destination {
             Self::Albums => mw::zhuanji::view(cx),
             Self::Liked => mw::myfavorite::view(cx),
             Self::Favorites => mw::mystars::view(cx),
-            Self::Settings => mw::placeholder(LucideIcon::Settings, "设置", "设置页还在建设中", cx),
+            Self::Settings => mw::placeholder(
+                LucideIcon::Settings,
+                "设置",
+                "设置已经在独立的设置窗口里打开了",
+                cx,
+            ),
         }
     }
 }
@@ -315,7 +339,7 @@ impl Player {
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && this.search_open {
                 if let Some(first) = this.filtered(&*cx).into_iter().next() {
-                    this.active = first;
+                    this.go_to(first, cx);
                 }
                 this.search_open = false;
             }
@@ -323,8 +347,18 @@ impl Player {
         })
         .detach();
 
+        // 配置文件：先读盘（第一次跑就把 data/config.json 建出来），
+        // 下面引擎、音乐库、音量滑块都从这份里恢复上次的状态。
+        let config = services::config::init(cx);
+
         // 音量滑块：拖动就落到引擎上，超过一半先过一道听力警告。
-        let volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01));
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.01)
+                .default_value(config.settings.volume)
+        });
         cx.subscribe_in(
             &volume,
             window,
@@ -338,8 +372,21 @@ impl Player {
 
         // 播放引擎与状态快照都放在全局；计时器也在这里拉起来。
         audio::init(cx);
+        // 音量和循环模式是上次退出时的值。
+        audio::restore_settings(cx, &config.settings);
         // 内嵌封面缓存：音乐库卡片和浮动栏都从这里取图。
         services::covers::init(cx);
+        // 挂载过的音乐库文件夹装回去（会顺手扫一遍选中那栏）。
+        pages::mainwindow::library::restore(cx, &config.library);
+
+        // 退出前把防抖窗口里还没落盘的那次改动写掉（刚拖完音量就关程序不会丢）。
+        cx.on_app_quit(|_, cx| {
+            if let Err(error) = services::config::flush(cx) {
+                eprintln!("退出前保存配置失败：{error}");
+            }
+            async {}
+        })
+        .detach();
 
         let player = Self {
             active: Destination::Home,
@@ -460,6 +507,19 @@ impl Player {
                     || d.key().contains(&query)
             })
             .collect()
+    }
+
+    /// 跳到某个目的地。
+    ///
+    /// 设置不占主窗口的页面：点它是开一个独立的设置窗口，主窗口这边保持原样，
+    /// 关掉设置窗口回来还是刚才那一页。
+    fn go_to(&mut self, destination: Destination, cx: &mut Context<Self>) {
+        if destination == Destination::Settings {
+            pages::settings::open(cx);
+            return;
+        }
+        self.active = destination;
+        cx.notify();
     }
 
     /// 圆形图标按钮；`active` 表示随机 / 循环这类开关处于开启状态。
@@ -722,7 +782,12 @@ impl Player {
         let theme = UiTheme::read(cx).clone();
         let now = audio::bar_view(cx);
         // 先把这一帧的歌词记进换行状态：换了行下一次绘制就带着上滑动画。
-        self.lyric.set(&now.title, &now.lyric);
+        // 没有曲目时不记：清干净，免得下次开播先滑一屏上一首的旧词。
+        if now.loaded {
+            self.lyric.set(&now.title, &now.lyric);
+        } else {
+            self.lyric.clear();
+        }
         // 出错时优先把原因说出来，比显示时间有用。
         let detail = match now.error.as_deref() {
             Some(error) => error.to_string(),
@@ -746,14 +811,17 @@ impl Player {
             Some(source) => div()
                 .size(px(COVER_SIZE))
                 .flex_shrink_0()
-                // 圆形裁切：图片是方的，不裁会露出四个角。
-                .rounded_full()
+                // 圆角钉死 20px（`primitives::COVER_RADIUS`），不跟着尺寸或主题走。
+                // 图片自己也要圆一遍：父容器的 `overflow_hidden` 只保底，
+                // 图本身不圆的话四个直角还是会从弧线外漏出来。
+                .rounded(primitives::COVER_RADIUS)
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgba(0xFFFFFF24))
                 .child(
                     primitives::image(source)
                         .size_full()
+                        .rounded(primitives::COVER_RADIUS)
                         .object_fit(ObjectFit::Cover),
                 ),
             None => div()
@@ -762,7 +830,7 @@ impl Player {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .rounded(primitives::COVER_RADIUS)
                 .bg(rgb(0x002E_2E35))
                 .border_1()
                 .border_color(rgba(0xFFFFFF24))
@@ -773,20 +841,37 @@ impl Player {
                 ),
         };
 
-        let text = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(self.lyric_line(&theme, window, cx))
-            .child(
+        // 没有曲目时两行信息都是空话（「《还没有在播放》 · 0:00/--:--」），
+        // 收成一行粗体的「没有媒体」比灰一片字更清楚。
+        let text = if now.loaded {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(self.lyric_line(&theme, window, cx))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(rgba(0xFFFFFFB0))
+                        .child(detail),
+                )
+        } else {
+            div().flex_1().min_w_0().flex().items_center().child(
                 div()
+                    .debug_selector(|| "bar-idle".into())
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .text_size(px(13.))
-                    .text_color(rgba(0xFFFFFFB0))
-                    .child(detail),
-            );
+                    .text_size(px(15.))
+                    .line_height(px(LYRIC_LINE_HEIGHT))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(0xFFFFFFD0))
+                    .child("没有媒体"),
+            )
+        };
 
         // 循环图标：关 → 灰，列表循环 / 单曲循环 → 白色高亮。
         let repeat_color = if now.repeat.is_on() {
@@ -1014,14 +1099,17 @@ impl Player {
             .collapsed(collapsed)
             .h(px(42.))
             .icon(
-                gpui_icons::lucide(destination.icon())
-                    .size(icon_size)
-                    .text_color(icon_color),
+                // 外层包一层只为挂调试选择器：`SidebarItem` 的 `.id()` 不进调试选择器，
+                // 测试要靠图标的位置找到这一行（点图标同样会冒泡到整行的点击处理）。
+                div()
+                    .debug_selector(move || format!("nav-icon-{}", destination.key()))
+                    .child(
+                        gpui_icons::lucide(destination.icon())
+                            .size(icon_size)
+                            .text_color(icon_color),
+                    ),
             )
-            .on_activate(cx.listener(move |this, _, _, cx| {
-                this.active = destination;
-                cx.notify();
-            }))
+            .on_activate(cx.listener(move |this, _, _, cx| this.go_to(destination, cx)))
             .into_any_element()
     }
 
@@ -1441,6 +1529,9 @@ impl Render for Player {
         // 高音量警告弹窗，同样挂最外层。
         root = root.child(self.volume_warning_dialog(window, cx));
 
+        // 添加音乐来源（本地文件夹 / WebDAV）的弹窗，同样挂最外层。
+        root = root.child(pages::mainwindow::library::add_source_dialog(window, cx));
+
         root
     }
 }
@@ -1588,7 +1679,9 @@ mod tests {
 
         // 播到第二行：旧行留在上面，新行排在下面等着被顶上来。
         play(cx, "测试", 31.);
-        let previous = cx.debug_bounds("lyric-previous").expect("换行后应保留上一行");
+        let previous = cx
+            .debug_bounds("lyric-previous")
+            .expect("换行后应保留上一行");
         let current = cx.debug_bounds("lyric-current").expect("换行后应画新行");
         assert_eq!(
             previous.size.height,
@@ -1655,6 +1748,97 @@ mod tests {
         assert!(
             cx.debug_bounds("lyric-current").is_none(),
             "换歌不该滑上一首的歌词"
+        );
+    }
+
+    /// 点侧边栏底部的「设置」开一个独立的设置窗口，主窗口这一页保持不动。
+    #[gpui_kit::test]
+    fn the_settings_item_opens_its_own_window(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(ui::theme::init);
+        let (player, cx) = cx.add_window_view(|window, cx| Player::new(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let before = cx.update(|_, cx| cx.windows().len());
+        let settings = cx
+            .debug_bounds("nav-icon-settings")
+            .expect("侧边栏应有设置入口");
+        cx.simulate_click(settings.center(), Default::default());
+
+        assert_eq!(
+            cx.update(|_, cx| cx.windows().len()),
+            before + 1,
+            "点设置应多开一个窗口"
+        );
+        assert_eq!(
+            cx.update(|_, cx| player.read(cx).active),
+            Destination::Home,
+            "主窗口不该切到设置页，原来哪一页还是哪一页"
+        );
+
+        // 再点一次：复用已经开着的窗口，不会再开一个。
+        let settings = cx
+            .debug_bounds("nav-icon-settings")
+            .expect("侧边栏应有设置入口");
+        cx.simulate_click(settings.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| cx.windows().len()),
+            before + 1,
+            "设置窗口只该有一个"
+        );
+    }
+
+    /// 没有曲目时浮动栏只留一行粗体的「没有媒体」，不画歌词和那串灰字详情。
+    #[gpui_kit::test]
+    fn an_idle_bar_shows_a_single_line(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(ui::theme::init);
+        let (_, cx) = cx.add_window_view(|window, cx| Player::new(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            cx.debug_bounds("bar-idle").is_some(),
+            "没有曲目时该显示「没有媒体」"
+        );
+        assert!(
+            cx.debug_bounds("lyric-line").is_none(),
+            "没有曲目时不该再画歌词行"
+        );
+        assert!(
+            cx.debug_bounds("bar.progress").is_none(),
+            "没有曲目时也没有进度条"
+        );
+
+        // 开一首再停（队列清空）后回来，仍旧是那一行，不留上一首的歌词。
+        cx.update(|_, cx| {
+            let mut now = audio::state(cx);
+            now.queue = vec![ui::now_playing::Track::new(
+                std::path::PathBuf::from("/music/测试.mp3"),
+                "测试",
+            )];
+            now.index = 0;
+            now.lyrics = ui::now_playing::parse_lrc("[00:00.00]第一行");
+            cx.set_global(now);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("lyric-line").is_some(),
+            "有曲目时回到歌词行"
+        );
+
+        cx.update(|_, cx| {
+            let mut now = audio::state(cx);
+            now.queue.clear();
+            now.index = 0;
+            now.lyrics.clear();
+            cx.set_global(now);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("bar-idle").is_some(),
+            "清空队列后回到空闲态"
+        );
+        assert!(
+            cx.debug_bounds("lyric-line").is_none(),
+            "空闲时歌词行应退场"
         );
     }
 

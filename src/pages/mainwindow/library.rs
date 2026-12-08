@@ -19,6 +19,7 @@ use crate::{
     audio,
     services::covers,
     ui::{
+        assets::OSU_ICON,
         button::{Button, ButtonSize, ButtonVariant},
         connect_to_webdav::{self, Outcome, Poll},
         dialog::{
@@ -33,9 +34,9 @@ use crate::{
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Entity, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Rgba,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, svg,
 };
 
 /// 页头与内容区的左右留白。
@@ -430,6 +431,21 @@ const REVEAL_FOLDER_LABEL: &str = {
     }
 };
 
+/// 操作条按钮高度：`ButtonSize::Sm` 是 28px，这里再加 4px，
+/// 让操作条和下面列表的间距看起来不那么挤。
+const TOOLBAR_BUTTON_HEIGHT: f32 = 32.0;
+
+/// 操作条上的按钮文案：比右键菜单短，不带「此文件夹」。
+const REVEAL_LIBRARY_LABEL: &str = {
+    if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在文件资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    }
+};
+
 /// 左栏文件夹的右键菜单：切换到此文件夹 / 在系统文件管理器里显示 / 取消挂载。
 fn folder_menu_items(index: usize, path: &Path) -> Vec<MenuItem> {
     let reveal = path.to_path_buf();
@@ -575,8 +591,127 @@ fn track_pane(
                         .child(count),
                 ),
         )
+        .child(track_toolbar(state, theme))
         .child(track_header(theme))
         .child(body)
+        .into_any_element()
+}
+
+/// 列表上方的操作条：全部播放 / 新建歌单 + 批量管理 / 在系统文件管理器里显示。
+///
+/// 「新建歌单」「批量管理」背后的功能还没做，这里先禁用，避免点下去没反应。
+fn track_toolbar(state: &LibraryState, theme: &UiTheme) -> AnyElement {
+    let has_files = !state.files.is_empty();
+    let folder = state.current().map(Path::to_path_buf);
+
+    let play_all = Button::new("library-play-all")
+        .variant(ButtonVariant::Default)
+        .size(ButtonSize::Sm)
+        .h(px(TOOLBAR_BUTTON_HEIGHT))
+        .aria_label("全部播放（按顺序）")
+        .disabled(!has_files)
+        .on_click(|_, _, cx| play_all(cx))
+        .child(toolbar_content(
+            LucideIcon::Play,
+            "全部播放（按顺序）",
+            theme.colors.primary_foreground,
+        ));
+
+    // 两颗连在一起的按钮：外角保留圆角，相邻的两个角压平、右边框去掉，
+    // 让中间只剩一条 1px 分隔线。
+    let new_playlist = Button::new("library-new-playlist")
+        .variant(ButtonVariant::Outline)
+        .size(ButtonSize::Sm)
+        .h(px(TOOLBAR_BUTTON_HEIGHT))
+        .aria_label("新建歌单")
+        .disabled(true)
+        .rounded_tr(px(0.))
+        .rounded_br(px(0.))
+        .border_r(px(0.))
+        .child(toolbar_content(
+            LucideIcon::ListPlus,
+            "新建歌单",
+            theme.colors.foreground,
+        ));
+    let batch_manage = Button::new("library-batch-manage")
+        .variant(ButtonVariant::Outline)
+        .size(ButtonSize::Sm)
+        .h(px(TOOLBAR_BUTTON_HEIGHT))
+        .aria_label("批量管理")
+        .disabled(true)
+        .rounded_tl(px(0.))
+        .rounded_bl(px(0.))
+        .child(toolbar_content(
+            LucideIcon::ListChecks,
+            "批量管理",
+            theme.colors.foreground,
+        ));
+
+    let reveal = Button::new("library-reveal")
+        .variant(ButtonVariant::Outline)
+        .size(ButtonSize::Sm)
+        .h(px(TOOLBAR_BUTTON_HEIGHT))
+        .aria_label(REVEAL_LIBRARY_LABEL)
+        .disabled(folder.is_none())
+        .on_click(move |_, _, _| {
+            if let Some(path) = folder.as_deref() {
+                reveal_folder_in_file_manager(path);
+            }
+        })
+        .child(toolbar_content(
+            LucideIcon::FolderOpen,
+            REVEAL_LIBRARY_LABEL,
+            theme.colors.foreground,
+        ));
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pb(px(10.))
+        .child(
+            div()
+                .debug_selector(|| "library-play-all".into())
+                .child(play_all),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .debug_selector(|| "library-new-playlist".into())
+                        .child(new_playlist),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "library-batch-manage".into())
+                        .child(batch_manage),
+                ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "library-reveal".into())
+                .child(reveal),
+        )
+        .into_any_element()
+}
+
+/// 操作条按钮里的「图标 + 文案」。
+fn toolbar_content(icon: LucideIcon, label: &'static str, color: Rgba) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(lucide(icon).size(px(15.)).text_color(color))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(label),
+        )
         .into_any_element()
 }
 
@@ -934,6 +1069,16 @@ fn play_from_library(cx: &mut App, index: usize) {
     audio::play(cx, queue, index);
 }
 
+/// 「全部播放（按顺序）」：整个文件夹从第一首开始，按列表顺序入队。
+fn play_all(cx: &mut App) {
+    let state = state(cx);
+    if state.files.is_empty() {
+        return;
+    }
+    let queue: Vec<Track> = state.files.iter().map(track_from).collect();
+    audio::play(cx, queue, 0);
+}
+
 // ---- 添加音乐来源 ----
 
 /// 来源卡片左侧图标方块的边长。
@@ -1167,7 +1312,7 @@ fn choose_source_popup(theme: &UiTheme, cx: &mut App) -> gpui_kit::Stateful<gpui
                 .child(source_card(
                     "add-source-local",
                     theme,
-                    LucideIcon::Folder,
+                    SourceIcon::Lucide(LucideIcon::Folder),
                     "本地文件夹",
                     "从本地电脑文件夹中添加音乐资源",
                     move |_, window, cx| {
@@ -1177,10 +1322,17 @@ fn choose_source_popup(theme: &UiTheme, cx: &mut App) -> gpui_kit::Stateful<gpui
                         cx.defer(|cx| pick_folders(cx));
                     },
                 ))
+                .child(source_card_soon(
+                    "add-source-osu",
+                    theme,
+                    SourceIcon::App(OSU_ICON),
+                    "从 osu！谱面中听音乐",
+                    "从本机osu!（lazer/stable）实例的 songs文件夹中获取谱面以播放音乐",
+                ))
                 .child(source_card(
                     "add-source-webdav",
                     theme,
-                    LucideIcon::Server,
+                    SourceIcon::Lucide(LucideIcon::Server),
                     "WebDAV",
                     "从 WebDAV 服务器中添加音乐资源",
                     |_, _, cx| start_webdav_login(cx),
@@ -1311,11 +1463,9 @@ fn webdav_done_popup(
                 )
                 .child(dialog_title("add-source-title", cx).child("WebDAV 已连接")),
         )
-        .child(
-            dialog_description("add-source-desc", cx).child(format!(
-                "{name} 连接成功。曲目抓取接入之后，就能在音乐库里浏览服务器上的音乐。"
-            )),
-        )
+        .child(dialog_description("add-source-desc", cx).child(format!(
+            "{name} 连接成功。曲目抓取接入之后，就能在音乐库里浏览服务器上的音乐。"
+        )))
         .child(
             div()
                 .debug_selector(|| "add-source-connected".into())
@@ -1401,11 +1551,42 @@ fn webdav_failed_popup(
         )
 }
 
+/// 来源卡片的图标：Lucide 内置图标，或应用自带（`assets/icon`）的 SVG。
+///
+/// 自带 SVG 走 `svg()` + [`AppAssets`](crate::ui::assets::AppAssets) 的资源路径，
+/// 和 Lucide 共用一张资源表。
+#[derive(Clone, Copy)]
+enum SourceIcon {
+    Lucide(LucideIcon),
+    App(&'static str),
+}
+
+impl SourceIcon {
+    /// 图标方块里那一枚 18px 的图标。
+    ///
+    /// 自带 SVG 的墨迹通常只占画布的一半（比如 osu! 的圆标在 100×100 里只占 48），
+    /// 按 18px 画会缩成一小点，所以给它们更大的盒子再靠方块居中。
+    fn element(self, theme: &UiTheme) -> AnyElement {
+        let color = theme.colors.muted_foreground;
+        match self {
+            Self::Lucide(icon) => lucide(icon)
+                .size(px(18.))
+                .text_color(color)
+                .into_any_element(),
+            Self::App(path) => svg()
+                .path(path)
+                .size(px(32.))
+                .text_color(color)
+                .into_any_element(),
+        }
+    }
+}
+
 /// 来源卡片的共同骨架：图标方块 + 标题 + 说明。
 fn source_card_shell(
     id: &'static str,
     theme: &UiTheme,
-    icon: LucideIcon,
+    icon: SourceIcon,
     title: &'static str,
     description: &'static str,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1430,14 +1611,12 @@ fn source_card_shell(
                 .justify_center()
                 .rounded(theme.radius.sm)
                 .bg(theme.colors.muted)
-                .child(
-                    lucide(icon)
-                        .size(px(18.))
-                        .text_color(theme.colors.muted_foreground),
-                ),
+                .child(icon.element(theme)),
         )
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -1462,7 +1641,7 @@ fn source_card_shell(
 fn source_card(
     id: &'static str,
     theme: &UiTheme,
-    icon: LucideIcon,
+    icon: SourceIcon,
     title: &'static str,
     description: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1473,6 +1652,32 @@ fn source_card(
         .cursor_pointer()
         .hover(move |style| style.bg(accent).border_color(ring))
         .on_click(on_click)
+        .into_any_element()
+}
+
+/// 还没接通的来源：整块压淡、右侧标「施工中」，不接点击。
+fn source_card_soon(
+    id: &'static str,
+    theme: &UiTheme,
+    icon: SourceIcon,
+    title: &'static str,
+    description: &'static str,
+) -> AnyElement {
+    source_card_shell(id, theme, icon, title, description)
+        .opacity(0.55)
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(theme.radius.sm)
+                .border_1()
+                .border_color(theme.colors.border)
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .text_color(theme.colors.muted_foreground)
+                .child("施工中"),
+        )
         .into_any_element()
 }
 
@@ -1788,13 +1993,18 @@ mod tests {
         visual.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+        let local = visual
+            .debug_bounds("add-source-local")
+            .expect("弹窗里应该有「本地文件夹」卡片");
+        let osu = visual
+            .debug_bounds("add-source-osu")
+            .expect("弹窗里应该有「从 osu！谱面中听音乐」卡片");
+        let webdav = visual
+            .debug_bounds("add-source-webdav")
+            .expect("弹窗里应该有「WebDAV」卡片");
         assert!(
-            visual.debug_bounds("add-source-local").is_some(),
-            "弹窗里应该有「本地文件夹」卡片"
-        );
-        assert!(
-            visual.debug_bounds("add-source-webdav").is_some(),
-            "弹窗里应该有「WebDAV」卡片"
+            local.bottom() <= osu.top() && osu.bottom() <= webdav.top(),
+            "卡片顺序应是 本地文件夹 → osu! → WebDAV：local={local:?} osu={osu:?} webdav={webdav:?}"
         );
     }
 
@@ -2056,6 +2266,72 @@ mod tests {
             assert_eq!(now.selected, 0);
             assert!(now.files.is_empty());
             assert!(now.folder_menus.is_empty(), "文件夹没了，菜单也不该留着");
+        });
+    }
+
+    /// 右栏操作条：四颗按钮都在，点「全部播放」按列表顺序从第一首起播。
+    #[gpui_kit::test]
+    fn the_toolbar_plays_the_whole_folder_in_order(cx: &mut gpui_kit::TestAppContext) {
+        struct Probe;
+        impl gpui_kit::Render for Probe {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                super::view(cx)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::audio::init(cx);
+            crate::ui::theme::init(cx);
+            update(cx, |state| {
+                state.folders = vec!["/music/专辑".into()];
+                state.selected = 0;
+                state.files = ["a", "b", "c"]
+                    .iter()
+                    .map(|title| AudioFile {
+                        path: format!("/music/专辑/{title}.flac").into(),
+                        title: (*title).into(),
+                        artist: None,
+                        album: None,
+                        extension: "flac".into(),
+                        size: 1024,
+                    })
+                    .collect();
+            });
+        });
+
+        let (_, visual) = cx.add_window_view(|_, _| Probe);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        for id in [
+            "library-play-all",
+            "library-new-playlist",
+            "library-batch-manage",
+            "library-reveal",
+        ] {
+            assert!(visual.debug_bounds(id).is_some(), "操作条上应该有 {id}");
+        }
+
+        let play = visual
+            .debug_bounds("library-play-all")
+            .expect("「全部播放」应该画出来");
+        visual.simulate_click(play.center(), Default::default());
+        visual.run_until_parked();
+
+        visual.update(|_, cx| {
+            let now = crate::audio::state(cx);
+            assert_eq!(now.queue.len(), 3, "整个文件夹都该进队列");
+            assert_eq!(now.index, 0, "应该从第一首开始");
+            assert_eq!(
+                now.current().map(|track| track.title.as_str()),
+                Some("a"),
+                "队列顺序应与列表一致"
+            );
         });
     }
 }

@@ -61,6 +61,8 @@ const PLACEHOLDER_BG: u32 = 0x002E_2E35;
 const TRACK_COLOR: u32 = 0xD5_B4B4;
 /// 说明行的字色 `#FFF0F0`。
 const SUBTITLE_COLOR: u32 = 0xFF_F0F0;
+/// 没有媒体时控制按钮的图标色：35% 白，在卡片蒙版上读起来是「灰掉」而不是消失。
+const CONTROL_DISABLED_COLOR: u32 = 0xFFFF_FF59;
 
 /// 桌面常驻歌词卡片。
 pub struct DesktopLyrics {
@@ -149,10 +151,14 @@ impl DesktopLyrics {
                     .child(div().h(px(GAP_SUBTITLE_PROGRESS)).flex_shrink_0())
                     .child(self.progress(now.progress, cx))
                     .child(div().h(px(GAP_PROGRESS_CONTROLS)).flex_shrink_0())
-                    .child(self.controls(now.playing, cx))
             })
-            // 没有曲目时只要那一行字，下面留白。
-            .when(!loaded, |body| body.child(div().flex_1()))
+            // 没有曲目时中间留白，但控制按钮照样画出来：灰掉、点不动。
+            // 按钮位置固定在卡片底部，不会因为没歌就整块塌下去。
+            .when(!loaded, |body| {
+                body.child(div().flex_1())
+                    .child(div().h(px(GAP_PROGRESS_CONTROLS)).flex_shrink_0())
+            })
+            .child(self.controls(loaded, now.playing, cx))
             .into_any_element()
     }
 
@@ -275,7 +281,9 @@ impl DesktopLyrics {
     }
 
     /// 底部三颗按钮：上一曲 / 播放暂停 / 下一曲。
-    fn controls(&self, playing: bool, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// 没有曲目时三颗都画成灰色禁用态（`enabled == false`）：没有悬停反馈，也不接点击。
+    fn controls(&self, loaded: bool, playing: bool, cx: &mut Context<Self>) -> AnyElement {
         div()
             .w_full()
             .flex()
@@ -285,6 +293,7 @@ impl DesktopLyrics {
                 "desktop-lyrics-prev",
                 LucideIcon::ChevronFirst,
                 CONTROL_CHEVRON_ICON,
+                loaded,
                 cx.listener(|_, _: &ClickEvent, _, cx| {
                     audio::prev(cx);
                     // 托盘菜单上有曲目和播放状态，改完推到本轮 effect 之后再重建。
@@ -299,6 +308,7 @@ impl DesktopLyrics {
                     LucideIcon::Play
                 },
                 CONTROL_TOGGLE_ICON,
+                loaded,
                 cx.listener(|_, _: &ClickEvent, _, cx| {
                     audio::toggle(cx);
                     cx.defer(|cx| tray_menu::refresh(cx));
@@ -308,6 +318,7 @@ impl DesktopLyrics {
                 "desktop-lyrics-next",
                 LucideIcon::ChevronLast,
                 CONTROL_CHEVRON_ICON,
+                loaded,
                 cx.listener(|_, _: &ClickEvent, _, cx| {
                     audio::next(cx);
                     cx.defer(|cx| tray_menu::refresh(cx));
@@ -355,12 +366,20 @@ fn scrim() -> AnyElement {
 }
 
 /// 小号图标按钮：32px 点击区、24px 图标，悬停时铺一层很淡的白。
+///
+/// `enabled == false` 时图标换成 35% 白，去掉悬停底色与手型光标，也不接点击。
 fn icon_button(
     id: &'static str,
     icon: LucideIcon,
     size: f32,
+    enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let color = if enabled {
+        rgb(0x00FF_FFFF)
+    } else {
+        rgba(CONTROL_DISABLED_COLOR)
+    };
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -370,13 +389,11 @@ fn icon_button(
         .items_center()
         .justify_center()
         .rounded_full()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xFFFFFF1F)))
-        .child(
-            lucide(icon)
-                .size(px(size))
-                .text_color(rgb(0x00FF_FFFF)),
-        )
-        .on_click(on_click)
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(rgba(0xFFFFFF1F)))
+        })
+        .child(lucide(icon).size(px(size)).text_color(color))
+        .when(enabled, |el| el.on_click(on_click))
         .into_any_element()
 }

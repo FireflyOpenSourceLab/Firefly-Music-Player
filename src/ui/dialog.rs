@@ -164,6 +164,35 @@ pub fn dialog(
     window: &mut Window,
     cx: &mut App,
 ) -> Dialog {
+    dialog_inner(id, handle, popup, window, cx, true)
+}
+
+/// 关不掉的模态：点背景、按 Esc 都不会关闭，只有调用方自己 `handle.close()`。
+///
+/// 首次启动的欢迎流程用它 —— 用户必须点「开始」，这一屏不能被误触关掉。
+pub fn dialog_locked(
+    id: impl Into<ElementId>,
+    handle: &DialogHandle,
+    popup: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Dialog {
+    dialog_inner(id, handle, popup, window, cx, false)
+}
+
+/// [`dialog`] 与 [`dialog_locked`] 的共用实现。
+///
+/// `dismissible` 决定两件事：背景点击是否派发 Cancel、Cancel 是否被否决。
+/// 关不掉的那种把背景换成只遮挡不派发的 [`dialog_backdrop`]，
+/// 再把 `on_cancel` 的返回值钉成 false —— Kit 的约定是「回调返回 true 才关」。
+fn dialog_inner(
+    id: impl Into<ElementId>,
+    handle: &DialogHandle,
+    popup: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+    dismissible: bool,
+) -> Dialog {
     let id = id.into();
     let open = handle.is_open();
     let focus = modal_focus::prepare(id.clone(), open, window, cx);
@@ -187,6 +216,11 @@ pub fn dialog(
     .child(scope.boundary(false))
     .child(scope.boundary(true))
     .child(modal_viewport((id.clone(), "viewport"), popup, window, cx));
+    let backdrop = if dismissible {
+        dismiss_backdrop(cx)
+    } else {
+        dialog_backdrop(cx)
+    };
     Dialog::new(cx)
         .handle(handle.clone())
         .close_on_escape(false)
@@ -194,10 +228,11 @@ pub fn dialog(
         .items_center()
         .justify_center()
         .p(t.space(4.))
-        .backdrop(dismiss_backdrop(cx).opacity(entrance))
+        .backdrop(backdrop.opacity(entrance))
         .popup(popup)
         // Enter in an arbitrary child must not dismiss an unfinished form.
         .on_ok(|_, _, _| false)
+        .on_cancel(move |_, _, _| dismissible)
 }
 /// Keeps a modal's full content reachable even in a short window.
 ///

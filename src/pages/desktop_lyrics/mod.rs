@@ -91,13 +91,16 @@ mod tests {
         }
     }
 
-    /// 没有曲目时：一行粗体「没有媒体」，不画进度线和按钮。
+    /// 没有曲目时：一行粗体「没有媒体」，不画进度线，但三颗控制按钮留在原位（灰色禁用）。
     #[gpui_kit::test]
     fn an_idle_card_only_says_there_is_no_media(cx: &mut gpui_kit::TestAppContext) {
         cx.update(crate::ui::theme::init);
         let (_, cx) = cx.add_window_view(|_, _| DesktopLyrics::new());
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
+        let card = cx
+            .debug_bounds("desktop-lyrics-card")
+            .expect("窗口里应该画出卡片");
         assert!(
             cx.debug_bounds("desktop-lyrics-idle").is_some(),
             "没曲目时该显示「没有媒体」"
@@ -107,10 +110,18 @@ mod tests {
             cx.debug_bounds("desktop-lyrics-progress").is_none(),
             "没曲目时不该有进度线"
         );
-        assert!(
-            cx.debug_bounds("desktop-lyrics-play").is_none(),
-            "没曲目时不该有播放按钮"
-        );
+        // 按钮仍然画出来，只是灰掉、点不动：卡片底部不会因为没歌而塌一块。
+        for id in [
+            "desktop-lyrics-prev",
+            "desktop-lyrics-play",
+            "desktop-lyrics-next",
+        ] {
+            let button = cx.debug_bounds(id).unwrap_or_else(|| panic!("缺了 {id}"));
+            assert!(
+                button.bottom() <= card.bottom() && button.top() >= card.top(),
+                "{id} 应仍排在卡片之内：button={button:?} card={card:?}"
+            );
+        }
     }
 
     /// 点进度线：按比例跳转（1/4 ≈ 50 秒）。

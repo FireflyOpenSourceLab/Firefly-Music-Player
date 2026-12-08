@@ -95,10 +95,7 @@ mod tests {
         let card = card_bounds(area(), Corner::BottomRight);
         assert_eq!(
             card.origin,
-            point(
-                px(1440. - 24. - 356.),
-                px(900. - 24. - CARD_HEIGHT)
-            )
+            point(px(1440. - 24. - 356.), px(900. - 24. - CARD_HEIGHT))
         );
         assert_eq!(
             card.bottom(),

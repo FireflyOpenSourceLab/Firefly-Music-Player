@@ -6,7 +6,7 @@
 //! 打开入口见 [`super::window::open`]：主窗口侧边栏底部的「设置」和 spotlight
 //! 搜索回车都走那里。
 
-use crate::ui::{scroll_area::ScrollArea, theme::UiTheme};
+use crate::ui::{app_theme, scroll_area::ScrollArea, theme::UiTheme};
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, Render, Styled, Window, div, px,
 };
@@ -62,7 +62,8 @@ impl SettingsView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(theme.colors.sidebar)
+            // 半透明：窗口开了系统模糊，这一栏是玻璃而不是实色（与主窗口一致）。
+            .bg(app_theme::glass(&theme))
             .child(
                 ScrollArea::new("settings-nav-scroll")
                     .flex_1()
@@ -100,10 +101,10 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
+        // 根节点不铺底色：铺一层实色会把左栏背后的模糊挡住，右栏的页面自己是不透明的。
         div()
             .size_full()
             .flex()
-            .bg(theme.colors.sidebar)
             .text_color(theme.colors.foreground)
             .font_family(theme.fonts.body.clone())
             .child(self.sidebar(cx))
@@ -175,6 +176,59 @@ mod tests {
         assert!(
             cx.debug_bounds(Section::General.title_selector()).is_none(),
             "旧页必须整个换掉，不能叠着画"
+        );
+    }
+
+    /// 外观页：默认「跟随系统」，点「深色」立刻换主题，并把选择写进配置。
+    #[gpui_kit::test]
+    fn appearance_page_switches_the_theme(cx: &mut gpui_kit::TestAppContext) {
+        use crate::services::config;
+
+        cx.update(theme::init);
+        let (view, cx) = cx.add_window_view(|window, cx| SettingsView::new(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 切到外观页。
+        let nav = cx
+            .debug_bounds(Section::Appearance.nav_selector())
+            .expect("外观设置的导航项");
+        cx.simulate_click(nav.center(), Default::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).section()),
+            Section::Appearance
+        );
+
+        assert_eq!(
+            cx.update(|_, cx| theme::UiTheme::appearance(cx)),
+            theme::Appearance::System,
+            "默认跟随系统"
+        );
+        assert!(
+            cx.debug_bounds("settings-appearance-system").is_some(),
+            "三个选项都要画出来"
+        );
+
+        // 点「深色」：主题立刻切到深色那一套，配置也跟着记住。
+        let dark = cx
+            .debug_bounds("settings-appearance-dark")
+            .expect("深色那一行");
+        cx.simulate_click(dark.center(), Default::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            cx.update(|_, cx| theme::UiTheme::appearance(cx)),
+            theme::Appearance::Dark
+        );
+        assert_eq!(
+            cx.update(|_, cx| theme::UiTheme::read(cx).mode),
+            theme::ThemeMode::Dark,
+            "选中深色后装的必须是深色那一套"
+        );
+        assert_eq!(
+            cx.update(|_, cx| config::current(cx).settings.appearance),
+            config::Appearance::Dark,
+            "选择要落进配置，下次启动才记得"
         );
     }
 }

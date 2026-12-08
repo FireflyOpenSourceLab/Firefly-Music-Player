@@ -125,6 +125,70 @@ pub fn bar_view(cx: &App) -> BarView {
     }
 }
 
+/// 全窗口歌词屏要画的内容。
+///
+/// 和 [`BarView`] 分开：那边只要一句歌词，这边要整篇歌词、曲目元信息和剩余时长。
+/// 队列仍然不拷 —— 屏幕只画当前这一首。
+#[derive(Clone, Debug, Default)]
+pub struct LyricsView {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 当前曲目的文件路径：封面缓存按它找图。
+    pub path: Option<PathBuf>,
+    /// 文件扩展名（`flac` / `mp3`），画成小标签。
+    pub extension: String,
+    /// 整篇歌词，按时间升序。
+    pub lyrics: Vec<crate::ui::now_playing::LyricLine>,
+    /// 当前该高亮的那一行。
+    pub line: usize,
+    /// 归一化播放进度（`0..=1`）。
+    pub progress: f32,
+    pub elapsed: String,
+    /// 剩余时长，带负号，如 `-1:53`。
+    pub remaining: String,
+    pub loaded: bool,
+    pub playing: bool,
+    pub repeat: RepeatMode,
+}
+
+/// 读歌词屏要用的那一份状态。
+pub fn lyrics_view(cx: &App) -> LyricsView {
+    let fallback = NowPlaying::default();
+    let now = cx.try_global::<NowPlaying>().unwrap_or(&fallback);
+    let track = now.current();
+    let remaining = (now.duration - now.position).max(0.);
+    LyricsView {
+        title: track
+            .map(|track| track.title.clone())
+            .unwrap_or_else(|| "没有媒体".into()),
+        artist: track
+            .map(|track| track.artist.trim().to_string())
+            .unwrap_or_default(),
+        album: track
+            .map(|track| track.album.trim().to_string())
+            .unwrap_or_default(),
+        path: track.map(|track| track.path.clone()),
+        extension: track
+            .and_then(|track| track.path.extension())
+            .and_then(|ext| ext.to_str())
+            .map(str::to_uppercase)
+            .unwrap_or_default(),
+        lyrics: now.lyrics.clone(),
+        line: now.current_line(),
+        progress: now.progress(),
+        elapsed: now.elapsed_label(),
+        remaining: if now.duration > 0. {
+            format!("-{}", crate::ui::now_playing::format_time(remaining))
+        } else {
+            "--:--".to_string()
+        },
+        loaded: track.is_some(),
+        playing: now.playing,
+        repeat: now.repeat,
+    }
+}
+
 /// 列表里标「正在播的那首」只要路径和播放状态。
 #[derive(Clone, Debug, Default)]
 pub struct ListMark {

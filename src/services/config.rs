@@ -8,7 +8,7 @@
 //! | macOS   | `~/Library/Application Support/Fmp-data/` |
 //! | Linux   | `$XDG_DATA_HOME/Fmp-data/`，没设就是 `~/.local/share/Fmp-data/` |
 //!
-//! 文件里只放「下次启动还要用的东西」：挂载过的音乐库文件夹、音量、循环模式。
+//! 文件里只放「下次启动还要用的东西」：挂载过的音乐库文件夹、音量、循环模式、外观。
 //! 播放队列、播放位置、搜索框内容这类一次性的界面状态不写。
 //!
 //! 两条写盘规矩：
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio;
 use crate::pages::mainwindow::library;
 use crate::ui::now_playing::RepeatMode;
+use crate::ui::theme::{Appearance as UiAppearance, UiTheme};
 
 /// 文件名。
 pub const FILE_NAME: &str = "config.json";
@@ -65,7 +66,7 @@ pub struct Library {
 /// 设置项。
 ///
 /// 只放已经有真实实现、能被读回来应用的项；设置页里还是占位的分类
-/// （外观、插件、下载……）等接了实现再往这里加字段。
+/// （插件、下载……）等接了实现再往这里加字段。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -73,6 +74,44 @@ pub struct Settings {
     pub volume: f32,
     /// 循环模式。
     pub repeat: Repeat,
+    /// 亮暗色：默认跟随系统。
+    pub appearance: Appearance,
+}
+
+/// 亮暗色的三种选法。
+///
+/// 默认 [`Appearance::System`]：系统换到深色，程序跟着换，用户不用管。
+/// 选 [`Appearance::Light`] / [`Appearance::Dark`] 才是钉死一个。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// 跟随操作系统。
+    #[default]
+    System,
+    /// 始终浅色。
+    Light,
+    /// 始终深色。
+    Dark,
+}
+
+impl From<Appearance> for UiAppearance {
+    fn from(appearance: Appearance) -> Self {
+        match appearance {
+            Appearance::System => UiAppearance::System,
+            Appearance::Light => UiAppearance::Light,
+            Appearance::Dark => UiAppearance::Dark,
+        }
+    }
+}
+
+impl From<UiAppearance> for Appearance {
+    fn from(appearance: UiAppearance) -> Self {
+        match appearance {
+            UiAppearance::System => Appearance::System,
+            UiAppearance::Light => Appearance::Light,
+            UiAppearance::Dark => Appearance::Dark,
+        }
+    }
 }
 
 /// 循环模式在文件里的写法：`"off"` / `"all"` / `"one"`。
@@ -123,6 +162,7 @@ impl Default for Settings {
         Self {
             volume: audio::DEFAULT_VOLUME,
             repeat: Repeat::Off,
+            appearance: Appearance::System,
         }
     }
 }
@@ -131,11 +171,17 @@ impl Global for Config {}
 
 // ---- 启动与读盘 ----
 
-/// 读配置并放进全局；顺手保证文件存在（第一次跑就要有 `data/config.json` 可看可改）。
+/// 读配置并放进全局；目录已经在了就顺手保证文件存在（`data/config.json` 可看可改）。
+///
+/// **目录本身不在这里建**：首次启动的欢迎流程还没被确认，提前把目录落下来会让
+/// `is_first_run()` 立刻变假 —— 用户中途退出，下次启动就不再欢迎他了。
+/// 建目录是 [`ensure_data_dir`] 的事，由「开始」按钮触发。
 pub fn init(cx: &mut App) -> Config {
     let path = config_path();
     let config = read(&path);
-    if !path.exists()
+    let dir_exists = path.parent().is_some_and(Path::exists);
+    if dir_exists
+        && !path.exists()
         && let Err(error) = write(&path, &config)
     {
         eprintln!("创建配置文件失败（{}）：{error}", path.display());
@@ -161,7 +207,10 @@ pub fn read(path: &Path) -> Config {
             config
         }
         Err(error) => {
-            eprintln!("配置文件解析失败，改用默认值（{}）：{error}", path.display());
+            eprintln!(
+                "配置文件解析失败，改用默认值（{}）：{error}",
+                path.display()
+            );
             let _ = fs::copy(path, path.with_extension("json.bak"));
             Config::default()
         }
@@ -171,11 +220,13 @@ pub fn read(path: &Path) -> Config {
 /// 写一份：建目录 → 写临时文件 → 改名覆盖。
 pub fn write(path: &Path, config: &Config) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|error| format!("建目录 {} 失败：{error}", dir.display()))?;
+        fs::create_dir_all(dir)
+            .map_err(|error| format!("建目录 {} 失败：{error}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, text.as_bytes()).map_err(|error| format!("写 {} 失败：{error}", temp.display()))?;
+    fs::write(&temp, text.as_bytes())
+        .map_err(|error| format!("写 {} 失败：{error}", temp.display()))?;
     fs::rename(&temp, path).map_err(|error| format!("改名到 {} 失败：{error}", path.display()))
 }
 
@@ -261,6 +312,7 @@ fn snapshot(cx: &App) -> Config {
         settings: Settings {
             volume: audio::volume(cx),
             repeat: audio::state(cx).repeat.into(),
+            appearance: UiTheme::appearance(cx).into(),
         },
     }
 }
@@ -292,6 +344,26 @@ pub fn data_dir() -> PathBuf {
 /// 配置文件的完整路径。
 pub fn config_path() -> PathBuf {
     data_dir().join(FILE_NAME)
+}
+
+/// 是不是第一次跑：data 目录还不存在。
+///
+/// 用它决定要不要先弹欢迎窗口。注意判断的是**目录**而不是 `config.json`：
+/// 目录在、文件被用户删了，说明他至少跑过一次，不该再被当成新手。
+pub fn is_first_run() -> bool {
+    is_first_run_at(&data_dir())
+}
+
+/// 目录不存在就是首次运行。抽出来是为了能在测试里喂一个假路径。
+fn is_first_run_at(dir: &Path) -> bool {
+    !dir.exists()
+}
+
+/// 建 data 目录（欢迎窗口点「开始」时先落一步，免得用户点完什么都没发生）。
+pub fn ensure_data_dir() -> Result<PathBuf, String> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).map_err(|error| format!("建目录 {} 失败：{error}", dir.display()))?;
+    Ok(dir)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -361,8 +433,21 @@ mod tests {
         if !cfg!(target_os = "linux") {
             return;
         }
-        let dir = resolve_dir(None, Some(PathBuf::from("/home/me")), Some(PathBuf::from("rel")));
+        let dir = resolve_dir(
+            None,
+            Some(PathBuf::from("/home/me")),
+            Some(PathBuf::from("rel")),
+        );
         assert_eq!(dir, PathBuf::from("/home/me/.local/share/Fmp-data"));
+    }
+
+    /// 首次运行看的是「目录在不在」，不是「配置文件在不在」。
+    #[test]
+    fn first_run_follows_the_directory() {
+        let dir = scratch("first-run");
+        assert!(!is_first_run_at(&dir), "刚建好的目录不算首次运行");
+        let missing = dir.join("还没有这个目录");
+        assert!(is_first_run_at(&missing), "目录不存在才是首次运行");
     }
 
     #[test]
@@ -376,6 +461,7 @@ mod tests {
             settings: Settings {
                 volume: 0.35,
                 repeat: Repeat::One,
+                appearance: Appearance::Dark,
             },
         };
         let dir = scratch("round-trip");
@@ -386,6 +472,7 @@ mod tests {
         // 落盘的是能读的 JSON，而且留了换行与缩进。
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"repeat\": \"one\""));
+        assert!(text.contains("\"appearance\": \"dark\""));
         assert!(text.contains('\n'));
     }
 
@@ -400,6 +487,11 @@ mod tests {
         assert_eq!(config.library.selected, 0);
         assert_eq!(config.settings.volume, audio::DEFAULT_VOLUME);
         assert_eq!(config.settings.repeat, Repeat::Off);
+        assert_eq!(
+            config.settings.appearance,
+            Appearance::System,
+            "老配置没有 appearance 字段，默认跟随系统"
+        );
     }
 
     #[test]
@@ -456,7 +548,22 @@ mod tests {
             assert_eq!(config.library.folders, vec![PathBuf::from("/music/a")]);
             assert_eq!(config.settings.volume, audio::DEFAULT_VOLUME);
             assert_eq!(config.settings.repeat, Repeat::Off);
+            assert_eq!(config.settings.appearance, Appearance::System);
         });
+    }
+
+    /// 外观在配置与 UI 之间一一对应，默认跟随系统。
+    #[test]
+    fn appearance_maps_both_ways() {
+        for (saved, ui) in [
+            (Appearance::System, UiAppearance::System),
+            (Appearance::Light, UiAppearance::Light),
+            (Appearance::Dark, UiAppearance::Dark),
+        ] {
+            assert_eq!(UiAppearance::from(saved), ui);
+            assert_eq!(Appearance::from(ui), saved);
+        }
+        assert_eq!(Settings::default().appearance, Appearance::System);
     }
 
     /// 启动时把配置里的文件夹装回音乐库，并扫出里面能认的音频。

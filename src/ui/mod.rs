@@ -1,5 +1,6 @@
 pub mod app;
 pub mod app_theme;
+pub mod assets;
 pub mod button;
 /// WebDAV 登录：本机内部服务器 + 交给浏览器的表单页。
 ///

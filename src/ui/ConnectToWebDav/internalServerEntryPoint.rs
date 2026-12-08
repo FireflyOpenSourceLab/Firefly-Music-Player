@@ -155,9 +155,7 @@ fn new_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let mut value = (nanos as u64)
-        ^ ((nanos >> 64) as u64)
-        ^ (u64::from(std::process::id()) << 32);
+    let mut value = (nanos as u64) ^ ((nanos >> 64) as u64) ^ (u64::from(std::process::id()) << 32);
     // xorshift 打散：高位为零时纯时间戳看着像可猜的序号。
     value ^= value << 13;
     value ^= value >> 7;
@@ -193,22 +191,46 @@ fn serve_one(mut stream: TcpStream, token: &str, outcome: &Sender<Outcome>) -> b
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(_) => {
-            let _ = respond(&mut stream, 400, "Bad Request", "text/plain; charset=utf-8", b"bad request");
+            let _ = respond(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/plain; charset=utf-8",
+                b"bad request",
+            );
             return false;
         }
     };
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/connect.html") => {
-            let _ = respond(&mut stream, 200, "OK", "text/html; charset=utf-8", CONNECT_HTML.as_bytes());
+            let _ = respond(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                CONNECT_HTML.as_bytes(),
+            );
             false
         }
         ("GET" | "HEAD", "/connect.css") => {
-            let _ = respond(&mut stream, 200, "OK", "text/css; charset=utf-8", CONNECT_CSS.as_bytes());
+            let _ = respond(
+                &mut stream,
+                200,
+                "OK",
+                "text/css; charset=utf-8",
+                CONNECT_CSS.as_bytes(),
+            );
             false
         }
         ("GET" | "HEAD", "/favicon.ico") => {
-            let _ = respond(&mut stream, 204, "No Content", "text/plain; charset=utf-8", b"");
+            let _ = respond(
+                &mut stream,
+                204,
+                "No Content",
+                "text/plain; charset=utf-8",
+                b"",
+            );
             false
         }
         ("GET" | "HEAD", "/logo.png") => {
@@ -271,7 +293,13 @@ fn serve_one(mut stream: TcpStream, token: &str, outcome: &Sender<Outcome>) -> b
             }
         }
         _ => {
-            let _ = respond(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"not found");
+            let _ = respond(
+                &mut stream,
+                404,
+                "Not Found",
+                "text/plain; charset=utf-8",
+                b"not found",
+            );
             false
         }
     }
@@ -527,8 +555,14 @@ mod tests {
 
     #[test]
     fn display_name_falls_back_to_the_host() {
-        assert_eq!(display_name("  我的音乐库 ", "https://dav.example.com/a"), "我的音乐库");
-        assert_eq!(display_name("", "https://dav.example.com/a"), "dav.example.com");
+        assert_eq!(
+            display_name("  我的音乐库 ", "https://dav.example.com/a"),
+            "我的音乐库"
+        );
+        assert_eq!(
+            display_name("", "https://dav.example.com/a"),
+            "dav.example.com"
+        );
         assert_eq!(display_name("", "http://127.0.0.1:8080/"), "127.0.0.1:8080");
     }
 

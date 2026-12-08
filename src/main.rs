@@ -17,12 +17,12 @@ use gpui_kit::base::motion::{
 use gpui_kit::base::{Align, DialogHandle, ElementExt as _, Placement, Positioner};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Render, Rgba,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowDecorations,
-    WindowOptions, deferred, div, point, prelude::FluentBuilder as _, px, relative, rgb, rgba,
-    size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, ElementId,
+    Entity, Focusable as _, FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Render, Rgba,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, WindowBackgroundAppearance,
+    WindowDecorations, WindowHandle, WindowOptions, deferred, div, point,
+    prelude::FluentBuilder as _, px, relative, size,
 };
 use ui::{
     app::{AppConfig, run},
@@ -38,11 +38,14 @@ use ui::{
 };
 
 /// 自绘标题栏高度；macOS 红绿灯在其中的垂直位置据此居中。
-const TITLEBAR_HEIGHT: f32 = 40.;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 40.;
 
 /// 主窗口最小尺寸（逻辑像素）。
 const MIN_WINDOW_WIDTH: f32 = 900.;
 const MIN_WINDOW_HEIGHT: f32 = 600.;
+
+/// 应用名：窗口标题、`AppConfig` 与托盘菜单共用同一个字符串。
+const APP_TITLE: &str = "Firefly Music (Player)";
 
 /// 内容区底部浮动栏：高度、圆角，以及离左右两端与底部的间距。
 const FLOAT_BAR_HEIGHT: f32 = 70.;
@@ -51,8 +54,6 @@ const FLOAT_BAR_INSET_X: f32 = 120.;
 const FLOAT_BAR_INSET_BOTTOM: f32 = 12.;
 
 // ---- 浮动栏内部（Figma「主窗口内歌词控件」）----
-/// 栏身底色（近黑），与设计稿一致。
-const FLOAT_BAR_BG: u32 = 0x0018_181B;
 /// 封面的边长；圆角见 [`primitives::COVER_RADIUS`]（两处封面统一 20px）。
 const COVER_SIZE: f32 = 45.;
 /// 封面左侧留白（设计稿 19px）。
@@ -188,34 +189,88 @@ fn main() {
     // Opens the window with the Lucide icons, the HarmonyOS Sans fonts and the
     // theme pair from assets/theme.css; `gpuicn theme set` changes the base
     // color, radius and appearance.
-    run(
-        AppConfig::new("Firefly Music (Player)")
-            .themes(app_theme::light(), app_theme::dark())
-            .appearance(app_theme::APPEARANCE)
-            .window_options(WindowOptions {
-                // macOS / Windows：隐藏系统标题栏，改用自绘标题栏。
-                // Linux（X11/Wayland）：用客户端装饰隐藏服务端标题栏。
-                titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: None, // 由 AppConfig::install 填入窗口标题
-                    appears_transparent: true,
-                    // macOS 系统红绿灯左上角坐标，垂直居中于自绘标题栏。
-                    traffic_light_position: Some(point(px(16.), px((TITLEBAR_HEIGHT - 14.) / 2.))),
-                }),
-                window_decorations: Some(WindowDecorations::Client),
-                // 主窗口最小尺寸 900×600。
-                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-                // macOS：自绘标题栏时由应用自己处理拖动（start_window_move）。
-                app_owns_titlebar_drag: true,
-                ..Default::default()
-            }),
-        |window, cx| {
-            let player = Player::new(window, cx);
-            // 桌面常驻歌词：主窗口建好之后再开，避免在开窗过程中重入开窗。
-            // 它是常驻的，用户关不掉，也不会抢焦点。
-            cx.defer(|cx| pages::desktop_lyrics::open(cx));
-            player
-        },
-    );
+    //
+    // 外观先读配置：默认跟随系统，用户在设置里钉死浅色 / 深色也会记住。
+    // 放在 `run` 之前是为了让第一帧就是对的，不会先浅色闪一下再切深色。
+    let saved = services::config::read(&services::config::config_path());
+    let config = AppConfig::new(APP_TITLE)
+        .themes(app_theme::light(), app_theme::dark())
+        .appearance(saved.settings.appearance.into())
+        .window_options(main_window_options());
+
+    // 第一次跑（data 目录还不存在）：主窗口照常开，欢迎流程作为一层关不掉的
+    // 弹窗盖在上面 —— 它不再是独立窗口，用户点「开始」之前也出不去。
+    //
+    // 判定必须在 `run` 之前做：`Player::new` 会挂音乐库、恢复配置，
+    // 那些动作可能顺手把目录建出来，之后就再也认不出「第一次」了。
+    let first_run = services::config::is_first_run();
+    run(config, move |window, cx| {
+        let player = Player::new(window, cx);
+        if first_run {
+            pages::oobe::open(window, cx);
+        }
+        // 桌面常驻歌词：主窗口建好之后再开，避免在开窗过程中重入开窗。
+        // 它是常驻的，用户关不掉，也不会抢焦点。
+        cx.defer(|cx| pages::desktop_lyrics::open(cx));
+        player
+    });
+}
+
+/// 开主窗口（欢迎窗口的「开始」和托盘里的「打开主面板」共用）。
+///
+/// 每次现造一份 `WindowOptions`：它不是 `Clone`，而且关掉再重开时得是一份新的。
+fn open_main_window(cx: &mut App) {
+    // 先把 data 目录落下来，用户点「开始」的这一刻就算「初始化完成」了。
+    if let Err(error) = services::config::ensure_data_dir() {
+        eprintln!("创建数据目录失败：{error}");
+    }
+    match cx.open_window(main_window_options(), |window, cx| {
+        // 新窗口要自己跟着系统深浅色走。
+        ui::theme::follow_system(window, cx).detach();
+        cx.new(|cx| Player::new(window, cx))
+    }) {
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        Err(error) => eprintln!("打开主窗口失败: {error:?}"),
+    }
+    cx.activate(true);
+}
+
+/// 主窗口的开窗参数。
+///
+/// 抽成函数是为了「关掉主窗口之后从托盘重开」也能用同一份参数：`WindowOptions`
+/// 不是 `Clone`，所以只能现造一份，而不是把启动时那份存起来。
+fn main_window_options() -> WindowOptions {
+    WindowOptions {
+        // macOS / Windows：隐藏系统标题栏，改用自绘标题栏。
+        // Linux（X11/Wayland）：用客户端装饰隐藏服务端标题栏。
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some(APP_TITLE.into()),
+            appears_transparent: true,
+            // macOS 系统红绿灯左上角坐标，垂直居中于自绘标题栏。
+            traffic_light_position: Some(point(px(16.), px((TITLEBAR_HEIGHT - 14.) / 2.))),
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        // 毛玻璃：窗口自己开一层系统模糊（macOS 的 NSVisualEffectView、Windows 的
+        // acrylic），标题栏与侧边栏画半透明底色，桌面就从这两块透出来。
+        window_background: WindowBackgroundAppearance::Blurred,
+        // 主窗口最小尺寸 900×600。
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+        // macOS：自绘标题栏时由应用自己处理拖动（start_window_move）。
+        app_owns_titlebar_drag: true,
+        ..Default::default()
+    }
+}
+
+/// 当前活着的主窗口（根实体是 `Player` 的那个）。
+///
+/// 不能直接拿 `cx.windows().first()`：桌面歌词窗口一直开着，第一个往往就是它，
+/// 结果「打开主面板」只是把歌词窗口提到前面，主窗口关掉之后就彻底没反应了。
+fn main_window(cx: &App) -> Option<WindowHandle<Player>> {
+    cx.windows()
+        .iter()
+        .find_map(|handle| handle.downcast::<Player>())
 }
 
 /// 侧边栏的导航目的地。
@@ -304,6 +359,15 @@ impl Destination {
     }
 }
 
+/// 主窗口的根实体。
+///
+/// 关掉窗口不等于退出应用：托盘菜单、播放状态、当前页面都挂在这个实体上。
+/// 这里存一份强引用让它继续活着，托盘里的「打开主面板」才能用**同一个**实体
+/// 把窗口重新开出来（而不是新建一个播放器、把界面状态清空）。
+struct MainWindowRoot(Entity<Player>);
+
+impl Global for MainWindowRoot {}
+
 struct Player {
     /// 当前选中的导航项。
     active: Destination,
@@ -315,6 +379,11 @@ struct Player {
     search_open: bool,
     /// 音量滑块状态（0..=1），与引擎里记录的音量保持一致。
     volume: Entity<SliderState>,
+    /// 音量订阅当前挂在哪个窗口上。
+    ///
+    /// 订阅是绑窗口的：主窗口关掉再重开时句柄会变，得在第一帧重新挂上，
+    /// 否则新窗口里拖音量不会再落回引擎。
+    volume_window: Option<AnyWindowHandle>,
     /// 音量浮层是否展开。
     volume_open: bool,
     /// 本次会话是否已经确认过「高音量伤听力」；确认之后不再反复弹窗。
@@ -347,11 +416,16 @@ impl Player {
         })
         .detach();
 
-        // 配置文件：先读盘（第一次跑就把 data/config.json 建出来），
+        // 配置文件：先读盘（目录已经在了、只是文件被删了就补一份），
         // 下面引擎、音乐库、音量滑块都从这份里恢复上次的状态。
         let config = services::config::init(cx);
+        // 外观也按配置装一次。`AppConfig` 已经在开窗之前设过，这里再调是幂等的，
+        // 为的是「配置改了但主题没跟上」时也能在下一帧对齐。
+        ui::theme::UiTheme::set_appearance(cx, config.settings.appearance.into());
 
         // 音量滑块：拖动就落到引擎上，超过一半先过一道听力警告。
+        // 订阅要绑窗口，所以放在 `render` 的第一帧去挂（见 `Render for Player`）：
+        // 主窗口关掉再重开时，句柄变了也得重新挂一次。
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -359,16 +433,6 @@ impl Player {
                 .step(0.01)
                 .default_value(config.settings.volume)
         });
-        cx.subscribe_in(
-            &volume,
-            window,
-            |this, _, event: &SliderEvent, window, cx| {
-                if let SliderEvent::Change(value) = event {
-                    this.request_volume(value.end(), window, cx);
-                }
-            },
-        )
-        .detach();
 
         // 播放引擎与状态快照都放在全局；计时器也在这里拉起来。
         audio::init(cx);
@@ -394,6 +458,7 @@ impl Player {
             search,
             search_open: false,
             volume,
+            volume_window: None,
             volume_open: false,
             volume_confirmed: false,
             volume_pending: Rc::new(Cell::new(audio::DEFAULT_VOLUME)),
@@ -402,6 +467,9 @@ impl Player {
             lyric: LyricSwap::default(),
             volume_warning: DialogHandle::new(false),
         };
+        // 记下根实体：关掉主窗口之后它还得活着，托盘才能把窗口重新开出来。
+        let root = MainWindowRoot(cx.entity());
+        cx.set_global(root);
         // 托盘要在实体存在之后装：菜单动作要回写这个实体。
         player.install_tray(cx);
         // 元数据编辑弹窗的输入框与句柄（音乐库右键菜单用）。
@@ -440,10 +508,19 @@ impl Player {
             tray_menu::refresh(cx);
         });
 
-        // 点托盘里的「打开主面板」：把窗口提到最前，应用一并激活。
+        // 点托盘里的「打开主面板」：窗口还在就提到最前，已经被关掉就按原样重开一个。
         cx.on_action(|_: &tray_menu::TrayOpenWindow, cx: &mut App| {
-            if let Some(window) = cx.windows().first().copied() {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
+            if let Some(handle) = main_window(cx) {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            } else if let Some(player) = cx.try_global::<MainWindowRoot>().map(|r| r.0.clone()) {
+                // 根实体还是原来那个：当前页面、播放状态、侧边栏开合都原样回来。
+                if let Ok(handle) = cx.open_window(main_window_options(), move |window, cx| {
+                    // 新窗口要自己跟着系统深浅色走（旧窗口的订阅已经随窗口没了）。
+                    ui::theme::follow_system(window, cx).detach();
+                    player
+                }) {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
             }
             cx.activate(true);
         });
@@ -558,7 +635,7 @@ impl Player {
     /// 浮动栏的音量按钮；点一下开关音量浮层。
     ///
     /// 图标跟着音量变（静音是 `VolumeX`），浮层展开时底色常亮，和循环按钮的高亮语汇一致。
-    fn volume_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn volume_button(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
         let volume = audio::volume(cx);
         let open = self.volume_open;
         let icon = if volume <= 0.001 {
@@ -567,10 +644,12 @@ impl Player {
             LucideIcon::Volume2
         };
         let color = if open {
-            rgb(0x00FF_FFFF)
+            theme.colors.foreground
         } else {
-            rgba(0xFFFFFF8A)
+            theme.colors.muted_foreground
         };
+        let open_bg = theme.colors.foreground.opacity(0.12);
+        let hover_bg = theme.colors.foreground.opacity(0.08);
         // 浮层要贴在按钮上方，位置只能等布局算完才知道，先记下来。
         let anchor = self.volume_anchor.clone();
 
@@ -585,8 +664,8 @@ impl Player {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .when(open, |element| element.bg(rgba(0xFFFFFF24)))
-            .hover(|style| style.bg(rgba(0xFFFFFF14)))
+            .when(open, |element| element.bg(open_bg))
+            .hover(move |style| style.bg(hover_bg))
             .on_prepaint(move |bounds, _, _| anchor.set(bounds))
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_volume(window, cx)),
@@ -777,7 +856,7 @@ impl Player {
     /// 内容区底部的浮动歌词控件（Figma「主窗口内歌词控件」）。
     ///
     /// 从左到右：圆形封面 → 当前歌词 + 曲目信息 → 循环 / 音量 / 上一曲 / 播放暂停 / 下一曲。
-    /// 深色胶囊底板是设计稿定死的，不跟随浅色主题，和页面形成对比。
+    /// 底板、文字与图标都取自主题：浅色下是白底深字，深色下是深灰底浅字。
     fn floating_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = UiTheme::read(cx).clone();
         let now = audio::bar_view(cx);
@@ -817,7 +896,7 @@ impl Player {
                 .rounded(primitives::COVER_RADIUS)
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgba(0xFFFFFF24))
+                .border_color(theme.colors.border)
                 .child(
                     primitives::image(source)
                         .size_full()
@@ -831,13 +910,13 @@ impl Player {
                 .items_center()
                 .justify_center()
                 .rounded(primitives::COVER_RADIUS)
-                .bg(rgb(0x002E_2E35))
+                .bg(theme.colors.muted)
                 .border_1()
-                .border_color(rgba(0xFFFFFF24))
+                .border_color(theme.colors.border)
                 .child(
                     lucide(LucideIcon::Music)
                         .size(px(18.))
-                        .text_color(rgba(0xFFFFFFB8)),
+                        .text_color(theme.colors.muted_foreground),
                 ),
         };
 
@@ -855,7 +934,7 @@ impl Player {
                     div()
                         .truncate()
                         .text_size(px(13.))
-                        .text_color(rgba(0xFFFFFFB0))
+                        .text_color(theme.colors.muted_foreground)
                         .child(detail),
                 )
         } else {
@@ -868,18 +947,27 @@ impl Player {
                     .text_size(px(15.))
                     .line_height(px(LYRIC_LINE_HEIGHT))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(0xFFFFFFD0))
+                    .text_color(theme.colors.foreground)
                     .child("没有媒体"),
             )
         };
 
-        // 循环图标：关 → 灰，列表循环 / 单曲循环 → 白色高亮。
+        // 循环图标：关 → 次要色，列表循环 / 单曲循环 → 正文色高亮。
         let repeat_color = if now.repeat.is_on() {
-            rgb(0x00FF_FFFF)
+            theme.colors.foreground
         } else {
-            rgba(0xFFFFFF8A)
+            theme.colors.muted_foreground
         };
         let playing = now.playing;
+        let hover = theme.colors.foreground.opacity(0.08);
+        // 没有曲目时上一曲 / 播放暂停 / 下一曲都没有意义：图标压成灰色禁用态，
+        // 悬停和点击一并关掉，免得看起来能按、按了又没反应。
+        let transport = now.loaded;
+        let icon = if transport {
+            theme.colors.foreground
+        } else {
+            theme.colors.muted_foreground.opacity(0.55)
+        };
 
         let controls = div()
             .flex_shrink_0()
@@ -890,17 +978,21 @@ impl Player {
                 "bar.repeat",
                 LucideIcon::Repeat1,
                 repeat_color,
+                hover,
+                true,
                 cx.listener(|_, _: &ClickEvent, _window, cx| {
                     audio::cycle_repeat(cx);
                     // 托盘菜单重建要读播放状态，推到本轮 effect 之后再做。
                     cx.defer(|cx| tray_menu::refresh(cx));
                 }),
             ))
-            .child(self.volume_button(cx))
+            .child(self.volume_button(&theme, cx))
             .child(bar_icon_button(
                 "bar.prev",
                 LucideIcon::SkipBack,
-                rgb(0x00FF_FFFF),
+                icon,
+                hover,
+                transport,
                 cx.listener(|_, _: &ClickEvent, _window, cx| {
                     audio::prev(cx);
                     cx.defer(|cx| tray_menu::refresh(cx));
@@ -913,7 +1005,9 @@ impl Player {
                 } else {
                     LucideIcon::Play
                 },
-                rgb(0x00FF_FFFF),
+                icon,
+                hover,
+                transport,
                 cx.listener(|_, _: &ClickEvent, _window, cx| {
                     audio::toggle(cx);
                     cx.defer(|cx| tray_menu::refresh(cx));
@@ -922,12 +1016,15 @@ impl Player {
             .child(bar_icon_button(
                 "bar.next",
                 LucideIcon::SkipForward,
-                rgb(0x00FF_FFFF),
+                icon,
+                hover,
+                transport,
                 cx.listener(|_, _: &ClickEvent, _window, cx| {
                     audio::next(cx);
                     cx.defer(|cx| tray_menu::refresh(cx));
                 }),
-            ));
+            ))
+            .child(self.fullscreen_button(&theme));
 
         div()
             .id("content.floatbar")
@@ -943,16 +1040,18 @@ impl Player {
             .pl(px(FLOAT_BAR_PAD_LEFT))
             .pr(px(FLOAT_BAR_PAD_RIGHT))
             .rounded(px(FLOAT_BAR_RADIUS))
-            .bg(rgb(FLOAT_BAR_BG))
+            // 胶囊底板跟着主题走：浅色下是浅灰、深色下是比页面亮一档的深灰，
+            // 都靠描边和阴影从页面里浮起来，而不是一块固定的黑色。
+            .bg(theme.colors.secondary)
             .border_1()
-            .border_color(rgba(0xFFFFFF14))
+            .border_color(theme.colors.border)
             .shadow(theme.shadows.md.to_vec())
             .child(cover)
             .child(text)
             .child(controls)
             // 进度线贴在胶囊上沿，放在最后画，压住边框那一像素。
             .when(now.loaded, |bar| {
-                bar.child(self.progress_line(now.progress, cx))
+                bar.child(self.progress_line(&theme, now.progress, cx))
             })
             // 浮层用 deferred 画在窗口最上层，不参与栏内的弹性布局。
             .when(self.volume_open, |bar| bar.child(self.volume_popover(cx)))
@@ -963,9 +1062,11 @@ impl Player {
     ///
     /// 胶囊圆角半径等于半高，所以上沿的直段正好从 `FLOAT_BAR_RADIUS` 处开始；
     /// 进度线左右各让出一个半径，避免画到弧线上「戳」出圆角。
-    fn progress_line(&self, progress: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn progress_line(&self, theme: &UiTheme, progress: f32, cx: &mut Context<Self>) -> AnyElement {
         let anchor = self.progress_anchor.clone();
         let progress = progress.clamp(0., 1.);
+        let track = theme.colors.foreground.opacity(0.15);
+        let fill = theme.colors.foreground;
 
         div()
             .id("bar.progress")
@@ -989,14 +1090,8 @@ impl Player {
                     .h(px(PROGRESS_HEIGHT))
                     .rounded_full()
                     .overflow_hidden()
-                    .bg(rgba(0xFFFFFF38))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(progress))
-                            .rounded_full()
-                            .bg(rgb(0x00FF_FFFF)),
-                    ),
+                    .bg(track)
+                    .child(div().h_full().w(relative(progress)).rounded_full().bg(fill)),
             )
             .into_any_element()
     }
@@ -1019,6 +1114,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let line = |id: &'static str, text: &str| {
+            let color = theme.colors.foreground;
             div()
                 .debug_selector(move || id.into())
                 .h(px(LYRIC_LINE_HEIGHT))
@@ -1034,7 +1130,7 @@ impl Player {
                         // 行高钉死成行高：否则框按字体的自然行高裁，上下会被切掉一点。
                         .line_height(px(LYRIC_LINE_HEIGHT))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x00FF_FFFF))
+                        .text_color(color)
                         .child(text.to_string()),
                 )
         };
@@ -1095,6 +1191,8 @@ impl Player {
         let icon_size = theme.spacing.unit * 5_f32;
         SidebarItem::new(id, destination.label())
             .selected(selected)
+            // 导航栏是毛玻璃：条目不能再铺实色底，否则整栏被切成一块块方块。
+            .ghost()
             // 库不会自动下发折叠状态，条目必须自己声明，否则图标栏里仍会画出文字。
             .collapsed(collapsed)
             .h(px(42.))
@@ -1197,7 +1295,9 @@ impl Player {
             );
 
         // 中央搜索触发框：外观像输入框，点击打开 spotlight。
-        let search_hover = theme.colors.sidebar_accent;
+        // 底色是毛玻璃（很薄的白），悬停时只提亮一点点，别在玻璃带上糊出一块实色。
+        let search_bg = app_theme::field_glass(&theme, false);
+        let search_hover = app_theme::field_glass(&theme, true);
         let search_trigger = div()
             .id("titlebar.search")
             .h(px(28.))
@@ -1208,13 +1308,13 @@ impl Player {
             .gap(s * 2_f32)
             .px(s * 3_f32)
             .rounded_full()
-            .bg(search_hover)
+            .bg(search_bg)
             .border_1()
-            .border_color(theme.colors.sidebar_border)
+            .border_color(theme.colors.sidebar_border.opacity(0.45))
             .text_color(theme.colors.muted_foreground)
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .hover(move |style| style.bg(search_hover.opacity(0.7)))
+            .hover(move |style| style.bg(search_hover))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_search(window, cx);
             }))
@@ -1263,7 +1363,8 @@ impl Player {
             .h(px(TITLEBAR_HEIGHT))
             // 不再画通栏底边：标题栏与侧边栏同色同面，两者之间不留边界线。
             // 内容区上沿的分隔改由页面自己的上边框承担。
-            .bg(theme.colors.sidebar)
+            // 底色是半透明的：窗口背后开了系统模糊，这一条就成了一条毛玻璃带。
+            .bg(app_theme::glass(&theme))
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 // 双击切换最大化/还原，单击拖动窗口。
                 if event.click_count == 2 {
@@ -1316,7 +1417,8 @@ impl Player {
             results
                 .into_iter()
                 .map(|destination| {
-                    let accent = theme.colors.accent;
+                    // 悬停药丸也半透明：它浮在半透明的面板上，实色会像贴了一块补丁。
+                    let accent = theme.colors.accent.opacity(0.65);
                     let accent_fg = theme.colors.accent_foreground;
                     div()
                         .id(format!("spotlight.{}", destination.key()))
@@ -1350,10 +1452,13 @@ impl Player {
             .flex()
             .flex_col()
             .rounded(theme.radius.xl)
-            .bg(theme.colors.popover)
+            // 浮层底色也是半透明的，和外壳同一套玻璃语言；比侧边栏厚一点，
+            // 好让搜索结果压住下面页面的文字。
+            .bg(app_theme::panel_glass(&theme))
             .text_color(theme.colors.popover_foreground)
             .border_1()
-            .border_color(theme.colors.border)
+            // 边框也压淡：实色描边在半透明面板上会把「玻璃」切成一块硬边。
+            .border_color(theme.colors.border.opacity(0.6))
             .shadow(theme.shadows.lg.to_vec())
             .overflow_hidden()
             .child(
@@ -1368,9 +1473,15 @@ impl Player {
                             .size(s * 4.5_f32)
                             .text_color(theme.colors.muted_foreground),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.search))),
+                    // 不要输入框自带的白底和描边：它铺在半透明面板上会是一块实心补丁。
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search).bordered(false)),
+                    ),
             )
-            .child(div().h(px(1.)).bg(theme.colors.border))
+            .child(div().h(px(1.)).bg(theme.colors.border.opacity(0.6)))
             .child(
                 div()
                     .flex()
@@ -1406,33 +1517,85 @@ impl Player {
             .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
             .into_any_element()
     }
+
+    /// 浮动栏最右边那颗全屏按钮：shadcn 的实心 `primary` 底（浅色黑、深色白），
+    /// 点开盖住整个主窗口的歌词屏。
+    fn fullscreen_button(&self, theme: &UiTheme) -> AnyElement {
+        let colors = theme.colors;
+        div()
+            .id("bar.fullscreen")
+            .debug_selector(|| "bar.fullscreen".into())
+            .aria_label("全窗口歌词")
+            .size(px(BAR_ICON_BUTTON))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(colors.primary)
+            .cursor_pointer()
+            // 与 shadcn 的 hover 一致：往背景里让一成。
+            .hover(move |style| style.bg(colors.primary.opacity(0.9)))
+            .on_click(|_, window, cx| pages::lyrics_screen::open(window, cx))
+            .child(
+                lucide(LucideIcon::Maximize2)
+                    .size(px(16.))
+                    .text_color(colors.primary_foreground),
+            )
+            .into_any_element()
+    }
 }
 
 /// 浮动栏右侧的图标按钮：32px 圆形热区，悬停时叠一层淡白，图标本身保持设计稿的颜色。
+///
+/// `enabled == false` 时只剩一颗灰图标：没有悬停底色、没有手型光标，也不接点击。
 fn bar_icon_button(
     id: &'static str,
     icon: LucideIcon,
     color: Rgba,
+    hover: Rgba,
+    enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .size(px(BAR_ICON_BUTTON))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .rounded_full()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xFFFFFF14)))
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(move |style| style.bg(hover))
+        })
         .child(lucide(icon).size(px(BAR_ICON_SIZE)).text_color(color))
-        .on_click(on_click)
+        .when(enabled, |el| el.on_click(on_click))
         .into_any_element()
 }
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
+        // 滑块的订阅是绑窗口的。主窗口关掉再重开时句柄变了，第一帧把它重新挂到新窗口上；
+        // 正常渲染时这个判断只会走一次。
+        let window_handle = window.window_handle();
+        if self.volume_window != Some(window_handle) {
+            let volume = self.volume.clone();
+            cx.subscribe_in(
+                &volume,
+                window,
+                |this, _, event: &SliderEvent, window, cx| {
+                    if let SliderEvent::Change(value) = event {
+                        this.request_volume(value.end(), window, cx);
+                    }
+                },
+            )
+            .detach();
+            self.volume_window = Some(window_handle);
+        }
+        // 标题栏、导航栏、页面圆角缺口共用这一层半透明底色，三块才是同一片玻璃。
+        let glass = app_theme::glass(&theme);
         // 窄于阈值时自动收缩为图标栏：用派生的布局状态渲染，避免改写用户偏好，
         // 窗口重新变宽后侧边栏会恢复成用户先前选择的状态。
         let narrow = sidebar_narrow(window.viewport_size().width);
@@ -1445,6 +1608,8 @@ impl Render for Player {
 
         // 侧边栏：顶部品牌 + 两组导航，中间用分割线隔开。
         let sidebar = Sidebar::new("player.sidebar", "主导航")
+            // 导航自己的底色也得是玻璃：它铺满整栏，实色会把背后的模糊挡住。
+            .background(glass)
             .header(div().flex().items_center().gap(theme.spacing.unit * 2_f32))
             .child(sidebar_menu().gap(theme.spacing.unit).children([
                 self.nav_item("nav.home", Destination::Home, collapsed, cx),
@@ -1470,12 +1635,14 @@ impl Render for Player {
         // 内容区在左，页面本身是定位容器，底部叠一条浮动栏。
         // 标题栏已去掉通栏底边，这里用上边框把页面与标题栏分开（侧边栏一侧保持连通）。
         // 左上角 20px 圆角：圆角缺口露出外层外壳色，视觉上像一块嵌进侧边栏里的面板。
+        // 底色只带一点点透明（`page_glass`）：底下的玻璃与桌面模糊能透上来一丝，
+        // 但又不至于让列表文字跟着壁纸一起变。
         let page = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .relative()
-            .bg(theme.colors.background)
+            .bg(app_theme::page_glass(&theme))
             .rounded_tl(px(PAGE_CORNER_RADIUS))
             .overflow_hidden()
             .border_t_1()
@@ -1484,19 +1651,16 @@ impl Render for Player {
             .child(self.floating_bar(window, cx));
 
         // 外壳底色与侧边栏/标题栏一致，作为页面圆角缺口处的底色。
-        let content_row = div()
-            .size_full()
-            .flex()
-            .bg(theme.colors.sidebar)
-            .child(page);
+        // 这里也是半透明的：圆角切口露出来的是同一片毛玻璃，而不是另一块实色。
+        let content_row = div().size_full().flex().bg(glass).child(page);
 
         // 标题栏容器套在侧边栏（及内容区）之上，横跨窗口整个宽度。
+        // 根节点不铺底色：全铺一层实色会把窗口背后的模糊整片挡住。
         let mut root = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(theme.colors.background)
             .text_color(theme.colors.foreground)
             .font_family(theme.fonts.body.clone())
             .child(self.titlebar(window, cx))
@@ -1506,6 +1670,10 @@ impl Render for Player {
                     .collapsible(SidebarCollapsible::Icon)
                     // 侧边栏与页面之间不画边缘线：两者只靠底色与页面圆角区分。
                     .edge_border(false)
+                    // 导航与内容各自画自己的玻璃，外壳这里让位，
+                    // 否则两层半透明叠起来就快变成实色了。
+                    .transparent_surface()
+                    .transparent_content()
                     .sidebar(sidebar)
                     .content(content_row)
                     .on_change(cx.listener(|this, state: &SidebarState, window, cx| {
@@ -1532,6 +1700,12 @@ impl Render for Player {
         // 添加音乐来源（本地文件夹 / WebDAV）的弹窗，同样挂最外层。
         root = root.child(pages::mainwindow::library::add_source_dialog(window, cx));
 
+        // 全窗口歌词屏：从浮动栏右侧的全屏按钮打开，整屏盖住主界面。
+        root = root.child(pages::lyrics_screen::screen(window, cx));
+
+        // 首次启动的欢迎流程：整屏盖住主界面，压在以上所有层之上，且关不掉。
+        root = root.child(pages::oobe::screen(window, cx));
+
         root
     }
 }
@@ -1539,6 +1713,28 @@ impl Render for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 托盘「打开主面板」：没有主窗口时现开一扇，并把 data 目录落下来。
+    ///
+    /// 这条路径平时靠人手点，容易漏 —— 尤其「目录要先建出来」这一步，
+    /// 少了它用户关掉窗口再重开还是会被当成第一次跑。
+    #[gpui_kit::test]
+    fn reopening_the_main_window_from_the_tray_creates_it(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(ui::theme::init);
+        let before = cx.update(|cx| cx.windows().len());
+
+        cx.update(|cx| open_main_window(cx));
+
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            before + 1,
+            "托盘里的「打开主面板」应多出一个主窗口"
+        );
+        assert!(
+            services::config::data_dir().exists(),
+            "开主窗口的这一刻 data 目录就该在"
+        );
+    }
 
     /// 阈值边界：950（含）收缩，951 不收缩；最小窗口宽度 900 也落在收缩区间。
     #[test]
@@ -1806,6 +2002,14 @@ mod tests {
             cx.debug_bounds("bar.progress").is_none(),
             "没有曲目时也没有进度条"
         );
+        // 上一曲 / 播放 / 下一曲仍然画出来，但已是灰色禁用态：
+        // 位置不跳、看起来不该能按。这里只验它们还在布局里。
+        for id in ["bar.prev", "bar.play", "bar.next"] {
+            assert!(
+                cx.debug_bounds(id).is_some(),
+                "空闲时 {id} 应该仍占着位置（灰色禁用）"
+            );
+        }
 
         // 开一首再停（队列清空）后回来，仍旧是那一行，不留上一首的歌词。
         cx.update(|_, cx| {
@@ -1922,6 +2126,28 @@ mod tests {
         cx.simulate_click(at, Default::default());
         let back = cx.update(|_, cx| audio::state(cx).position);
         assert!((back - 50.).abs() < 0.6, "回到 1/4 应到 50 秒，实际 {back}");
+    }
+
+    /// 浮动栏最右边那颗全屏按钮：点开盖住整个主窗口的歌词屏。
+    #[gpui_kit::test]
+    fn the_fullscreen_button_opens_the_lyrics_screen(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(ui::theme::init);
+        let (_, cx) = cx.add_window_view(|window, cx| Player::new(window, cx));
+
+        let button = cx
+            .debug_bounds("bar.fullscreen")
+            .expect("浮动栏里应有全屏按钮");
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|_, cx| pages::lyrics_screen::is_open(cx)),
+            "点全屏按钮应打开歌词屏"
+        );
+        assert!(
+            cx.debug_bounds("lyrics-screen").is_some(),
+            "歌词屏应真的画出来"
+        );
     }
 
     /// 音量按钮 → 浮层 → 听力警告的整条路径。

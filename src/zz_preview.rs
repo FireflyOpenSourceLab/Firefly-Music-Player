@@ -5,11 +5,10 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_icons::LucideAssetSource;
+use crate::ui::assets::AppAssets;
 use gpui_kit::{
     AppContext as _, Bounds, HeadlessAppContext, ParentElement as _, Styled as _, WindowBounds,
-    WindowOptions, px, size,
-    test::TestWindowExt as _,
+    WindowOptions, px, size, test::TestWindowExt as _,
 };
 
 /// 品红底衬：卡片没盖住的地方会留下品红，用它判断「透明」到底透没透。
@@ -31,13 +30,28 @@ impl gpui_kit::Render for Backdrop {
 }
 
 pub fn run() {
-    if std::env::var("FIREFLY_PREVIEW").as_deref() == Ok("dialog") {
-        run_dialog();
-        return;
+    match std::env::var("FIREFLY_PREVIEW").as_deref() {
+        Ok("dialog") => {
+            run_dialog();
+            return;
+        }
+        Ok("library") => {
+            run_library();
+            return;
+        }
+        Ok("oobe") => {
+            run_oobe();
+            return;
+        }
+        Ok("lyrics") => {
+            run_lyrics();
+            return;
+        }
+        _ => {}
     }
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(LucideAssetSource),
+        Arc::new(AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(|cx| {
@@ -67,9 +81,8 @@ pub fn run() {
 
     cx.update(|cx| {
         let mut now = crate::audio::state(cx);
-        now.queue = vec![
-            crate::ui::now_playing::Track::new(wav.clone(), "山鬼").with_artist("Winky诗")
-        ];
+        now.queue =
+            vec![crate::ui::now_playing::Track::new(wav.clone(), "山鬼").with_artist("Winky诗")];
         now.index = 0;
         now.position = 96.;
         now.duration = 245.;
@@ -158,7 +171,11 @@ pub fn run() {
         eprintln!(
             "{name}: rgba={:?} {}",
             (r, g, b, at(x, y).3),
-            if leaked { "← 透明（露出品红）" } else { "← 被盖住" }
+            if leaked {
+                "← 透明（露出品红）"
+            } else {
+                "← 被盖住"
+            }
         );
     }
 }
@@ -167,7 +184,7 @@ pub fn run() {
 fn run_dialog() {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(LucideAssetSource),
+        Arc::new(AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(|cx| {
@@ -221,6 +238,366 @@ fn run_dialog() {
     eprintln!("wrote .tmp-dialog.ppm {w}x{h}");
 }
 
+/// 音乐库右栏（文件夹名 + 操作条 + 歌曲列表）的离屏预览。
+fn run_library() {
+    struct Probe;
+    impl gpui_kit::Render for Probe {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            let theme = crate::ui::theme::UiTheme::read(cx).clone();
+            gpui_kit::div()
+                .size_full()
+                .bg(theme.colors.background)
+                .child(crate::pages::mainwindow::library::view(cx))
+        }
+    }
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::ui::app::bundled_fonts())
+            .expect("load fonts");
+        crate::ui::theme::init(cx);
+        use crate::pages::mainwindow::library::{AudioFile, LibraryState};
+        let files = [
+            (
+                "01 以父之名.flac",
+                "以父之名",
+                Some("周杰伦"),
+                Some("叶惠美"),
+                38_204_112,
+            ),
+            (
+                "02 懦夫.flac",
+                "懦夫",
+                Some("周杰伦"),
+                Some("叶惠美"),
+                32_119_004,
+            ),
+            (
+                "03 晴天.flac",
+                "晴天",
+                Some("周杰伦"),
+                Some("叶惠美"),
+                29_884_320,
+            ),
+            (
+                "04 三年二班.flac",
+                "三年二班",
+                Some("周杰伦"),
+                Some("叶惠美"),
+                30_112_880,
+            ),
+        ];
+        cx.set_global(LibraryState {
+            folders: vec!["/music/周杰伦 - 叶惠美".into()],
+            selected: 0,
+            files: files
+                .iter()
+                .map(|(name, title, artist, album, size)| AudioFile {
+                    path: format!("/music/周杰伦 - 叶惠美/{name}").into(),
+                    title: (*title).into(),
+                    artist: artist.map(str::to_string),
+                    album: album.map(str::to_string),
+                    extension: "flac".into(),
+                    size: *size,
+                })
+                .collect(),
+            ..Default::default()
+        });
+    });
+
+    let handle = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1000.), px(640.)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Probe),
+            )
+        })
+        .unwrap();
+
+    for _ in 0..6 {
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    let shot = cx.capture_screenshot(handle.into()).expect("离屏渲染");
+    let (w, h) = shot.dimensions();
+    let raw = shot.into_raw();
+    let mut ppm = Vec::with_capacity((w * h * 3) as usize + 32);
+    write!(ppm, "P6\n{w} {h}\n255\n").unwrap();
+    for pixel in raw.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(".tmp-library.ppm", ppm).expect("写 PPM");
+    eprintln!("wrote .tmp-library.ppm {w}x{h}");
+}
+
+/// 首次启动欢迎流程的离屏预览：主窗口尺寸的画布 + 盖在上面的整屏。
+struct OobeProbe;
+
+impl gpui_kit::Render for OobeProbe {
+    fn render(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::{ParentElement as _, Styled as _};
+        let theme = crate::ui::theme::UiTheme::read(cx).clone();
+        gpui_kit::div()
+            .size_full()
+            .bg(theme.colors.background)
+            .child(crate::pages::oobe::screen(window, cx))
+    }
+}
+
+/// 首次启动欢迎流程的离屏预览。
+fn run_oobe() {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::ui::app::bundled_fonts())
+            .expect("load fonts");
+        crate::ui::theme::init(cx);
+        // 配色改成跟主题走之后，深浅两套都要看一眼：加 `FIREFLY_PREVIEW_DARK=1` 出深色版。
+        if std::env::var("FIREFLY_PREVIEW_DARK").is_ok() {
+            crate::ui::theme::UiTheme::set_appearance(cx, crate::ui::theme::Appearance::Dark);
+        }
+    });
+
+    // 默认按主窗口的常见尺寸出图，这样能看到弹窗后面的背景层。
+    let width: f32 = std::env::var("FIREFLY_PREVIEW_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1200.);
+    let height: f32 = std::env::var("FIREFLY_PREVIEW_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(800.);
+    let handle = cx.update(|cx| {
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(width), px(height)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| OobeProbe),
+            )
+            .unwrap();
+        handle
+            .update(cx, |_, window, cx| {
+                crate::pages::oobe::open(window, cx);
+            })
+            .unwrap();
+        handle
+    });
+
+    for _ in 0..6 {
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    let shot = cx.capture_screenshot(handle.into()).expect("离屏渲染");
+    let (w, h) = shot.dimensions();
+    let raw = shot.into_raw();
+    let mut ppm = Vec::with_capacity((w * h * 3) as usize + 32);
+    write!(ppm, "P6\n{w} {h}\n255\n").unwrap();
+    for pixel in raw.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(".tmp-oobe.ppm", ppm).expect("写 PPM");
+    eprintln!("wrote .tmp-oobe.ppm {w}x{h}");
+}
+
+/// 全窗口歌词屏的离屏预览。
+struct LyricsProbe;
+
+impl gpui_kit::Render for LyricsProbe {
+    fn render(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::{ParentElement as _, Styled as _};
+        let theme = crate::ui::theme::UiTheme::read(cx).clone();
+        gpui_kit::div()
+            .size_full()
+            .bg(theme.colors.background)
+            .child(crate::pages::lyrics_screen::screen(window, cx))
+    }
+}
+
+fn run_lyrics() {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::ui::app::bundled_fonts())
+            .expect("load fonts");
+        crate::ui::theme::init(cx);
+        if std::env::var("FIREFLY_PREVIEW_DARK").is_ok() {
+            crate::ui::theme::UiTheme::set_appearance(cx, crate::ui::theme::Appearance::Dark);
+        }
+    });
+    cx.update(crate::services::covers::init);
+
+    // 造一个带封面的 WAV：封面用参考图里裁出来的那张，走真实的读标签链路。
+    let wav = PathBuf::from(".tmp-lyrics.wav");
+    write_wav(&wav);
+    // 封面素材是可选的：没有就按「无封面」画，别让预览直接 panic。
+    if let Ok(cover_bytes) = std::fs::read(".tmp-cover.png") {
+        crate::services::tags::write_all(
+            &wav,
+            &crate::services::tags::Tags::default(),
+            crate::services::tags::CoverChange::Set(&crate::services::tags::Cover {
+                bytes: cover_bytes,
+                mime: "image/png".into(),
+            }),
+        )
+        .expect("写封面");
+    }
+
+    cx.update(|cx| {
+        let mut now = crate::audio::state(cx);
+        now.queue = vec![
+            crate::ui::now_playing::Track::new(wav.clone(), "天命")
+                .with_artist("大羽动画制作组")
+                .with_album("同人 cop"),
+        ];
+        now.index = 0;
+        now.position = 78.;
+        now.duration = 175.;
+        now.playing = true;
+        now.lyrics = crate::ui::now_playing::parse_lrc(
+            "[00:00.00]破阵鼓\n\
+             [00:16.00]催马冲锋登城阙\n\
+             [00:32.00]烽火燃\n\
+             [00:48.00]遍野哀鸿观巨鹿\n\
+             [01:04.00]北风萧瑟\n\
+             [01:20.00]垓歌凄楚\n\
+             [01:36.00]英雄豪杰成败和赢输",
+        );
+        now.error = None;
+        cx.set_global(now);
+    });
+
+    let width: f32 = std::env::var("FIREFLY_PREVIEW_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1200.);
+    let height: f32 = std::env::var("FIREFLY_PREVIEW_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(760.);
+    let handle = cx.update(|cx| {
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(width), px(height)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| LyricsProbe),
+            )
+            .unwrap();
+        handle
+            .update(cx, |_, window, cx| {
+                crate::pages::lyrics_screen::open(window, cx);
+            })
+            .unwrap();
+        handle
+    });
+
+    // 封面第一帧只排进队列，多画几帧等后台读完。
+    for _ in 0..8 {
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    // FIREFLY_PREVIEW_STEP=1：再往前走一行，抓到滚动动画的中间帧，
+    // 用来看「整串一起动」时中间会不会空出一格。
+    let step = std::env::var("FIREFLY_PREVIEW_STEP").is_ok();
+    if step {
+        cx.update(|cx| {
+            let mut now = crate::audio::state(cx);
+            now.position = 94.;
+            cx.set_global(now);
+        });
+        // 第一帧只是让滚动状态换行、动画从「上一行」起跳；
+        // 再推时钟、再画一帧，才是真正的中间态。
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.background_executor()
+            .advance_clock(std::time::Duration::from_millis(170));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    let shot = cx.capture_screenshot(handle.into()).expect("离屏渲染");
+    let (w, h) = shot.dimensions();
+    let raw = shot.into_raw();
+    let mut ppm = Vec::with_capacity((w * h * 3) as usize + 32);
+    write!(ppm, "P6\n{w} {h}\n255\n").unwrap();
+    for pixel in raw.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    let out = if step { ".tmp-lyrics-mid.ppm" } else { ".tmp-lyrics.ppm" };
+    std::fs::write(out, ppm).expect("写 PPM");
+    eprintln!("wrote {out} {w}x{h}");
+}
+
 /// 音乐库空状态 + 弹窗，按主窗口里的方式叠起来。
 struct DialogProbe;
 
@@ -240,7 +617,8 @@ impl gpui_kit::Render for DialogProbe {
     }
 }
 
-fn write_wav(path: &std::path::Path) {    const RATE: u32 = 44_100;
+fn write_wav(path: &std::path::Path) {
+    const RATE: u32 = 44_100;
     let samples = RATE;
     let data_len = samples * 2;
     let mut bytes = Vec::with_capacity(44 + data_len as usize);

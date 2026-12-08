@@ -14,6 +14,7 @@ use super::{
     DesktopLyrics,
     geometry::{self, Corner},
 };
+use crate::ui::theme::follow_system;
 
 /// 窗口标题：系统里显示的名字（不进任务栏也仍然需要）。
 pub const TITLE: &str = "桌面歌词";
@@ -58,6 +59,9 @@ pub fn open(cx: &mut App) {
         window.set_window_title(TITLE);
         // 先钉层级再建视图：第一次绘制就已经在桌面层上了，不会闪一下又掉回去。
         super::native::stick_to_desktop(window);
+        // 这个窗口也读主题色（卡片的占位底色、文字），系统换深浅色时要跟着换。
+        // 它是常驻的：主窗口关掉之后，可能就剩它一个窗口在接系统变化。
+        follow_system(window, cx).detach();
         cx.new(|_| DesktopLyrics::new())
     });
 

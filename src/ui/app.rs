@@ -1,17 +1,17 @@
 //! One-call application start for gpuicn apps.
 //!
-//! `app::run` opens the platform with the Lucide icon assets, loads the
-//! bundled HarmonyOS Sans fonts, installs the light and dark themes, follows the
-//! operating system's appearance and opens the first window, so a starter
-//! `main.rs` is a window title, a theme pair and a root view.
+//! `app::run` opens the platform with the Lucide and application icon assets,
+//! loads the bundled HarmonyOS Sans fonts, installs the light and dark themes,
+//! follows the operating system's appearance and opens the first window, so a
+//! starter `main.rs` is a window title, a theme pair and a root view.
 
 use std::borrow::Cow;
 
-use gpui_icons::LucideAssetSource;
 use gpui_kit::{
     App, AppContext as _, Context, Render, SharedString, TitlebarOptions, Window, WindowOptions,
 };
 
+use super::assets::AppAssets;
 use super::theme::{Appearance, UiTheme, follow_system, init};
 
 /// What `run` sets up before the first window opens.
@@ -104,7 +104,7 @@ pub fn run<V: Render>(
         .expect("open the application window");
         cx.activate(true);
     };
-    let application = gpui_kit::platform::application().with_assets(LucideAssetSource);
+    let application = gpui_kit::platform::application().with_assets(AppAssets);
     #[cfg(target_family = "wasm")]
     {
         gpui_kit::platform::web_init();

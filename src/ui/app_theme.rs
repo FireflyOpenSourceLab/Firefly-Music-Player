@@ -2,6 +2,7 @@
 //! `gpuicn theme import`, or edit `assets/theme.css` and keep this file.
 
 use super::theme::{Appearance, ThemeMode, UiFonts, UiTheme};
+use gpui_kit::Rgba;
 
 /// The app's shadcn theme CSS (`:root` is light, `.dark` is dark).
 pub const CSS: &str = include_str!("../../assets/theme.css");
@@ -43,4 +44,59 @@ pub fn light() -> UiTheme {
 /// The dark theme from `assets/theme.css`.
 pub fn dark() -> UiTheme {
     theme(ThemeMode::Dark)
+}
+
+/// 标题栏与侧边栏的毛玻璃底色。
+///
+/// 模糊本身交给窗口：macOS 是一层 `NSVisualEffectView`（`WindowBackgroundAppearance::
+/// Blurred`），Windows 走 DWM 的 acrylic。这一层只负责压一道半透明底色——全透明会让
+/// 文字直接躺在桌面上、对比度靠壁纸决定，太不透明又看不出玻璃。
+///
+/// 深浅两套给的透明度不同：深色底色本来就暗，再叠太厚会糊成一块，所以放得更透一点。
+pub fn glass(theme: &UiTheme) -> Rgba {
+    let alpha = match theme.mode {
+        ThemeMode::Light => 0.68,
+        ThemeMode::Dark => 0.56,
+    };
+    theme.colors.sidebar.opacity(alpha)
+}
+
+/// 页面显示区（右侧内容面板）的底色：只比实色透一点点。
+///
+/// 它下面还压着 `content_row` 那层玻璃（[`glass`]），两层半透明会相乘：
+/// 0.90 叠在 0.68 上，真正透到桌面的只剩 3% 左右——壁纸的色温隐约能感觉到，
+/// 但列表文字仍然躺在接近实色的底上。再低就开始影响阅读了，所以两套都收得比较紧。
+pub fn page_glass(theme: &UiTheme) -> Rgba {
+    let alpha = match theme.mode {
+        ThemeMode::Light => 0.90,
+        ThemeMode::Dark => 0.86,
+    };
+    theme.colors.background.opacity(alpha)
+}
+
+/// 浮层（spotlight、命令面板）的半透明底色。
+///
+/// 比 [`glass`] 厚一些：浮层压在页面内容和遮罩之上，太透会让底下的列表文字透上来，
+/// 干扰搜索结果的阅读。深浅两套仍然分开给。
+pub fn panel_glass(theme: &UiTheme) -> Rgba {
+    let alpha = match theme.mode {
+        ThemeMode::Light => 0.76,
+        ThemeMode::Dark => 0.66,
+    };
+    theme.colors.popover.opacity(alpha)
+}
+
+/// 标题栏里那块搜索框的毛玻璃。
+///
+/// 它贴在已经有模糊的标题栏上，所以这里不用主题的 `sidebar_accent`（那是实色），
+/// 直接用一层很薄的白：深色下是「比周围亮一点」，浅色下是「比周围白一点」，
+/// 和 macOS 的搜索框观感一致，也不会在玻璃带上糊出一块实心色块。
+pub fn field_glass(theme: &UiTheme, hovered: bool) -> Rgba {
+    let alpha: f32 = match (theme.mode, hovered) {
+        (ThemeMode::Light, false) => 0.72,
+        (ThemeMode::Light, true) => 0.90,
+        (ThemeMode::Dark, false) => 0.06,
+        (ThemeMode::Dark, true) => 0.11,
+    };
+    gpui_kit::rgba(0xFF_FF_FF_00 | (alpha * 255.).round() as u32)
 }

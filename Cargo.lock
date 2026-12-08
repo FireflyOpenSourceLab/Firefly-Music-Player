@@ -10,6 +10,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-platform",
  "gpui-tray",
+ "image",
  "lofty",
  "objc2 0.6.5",
  "raw-window-handle",

@@ -26,12 +26,27 @@ const REPAINT_INTERVAL: Duration = Duration::from_millis(120);
 /// （无损大图有几 MB 一张，几千首全读进来会吃掉几个 GB）。
 const BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
+/// 磨砂版（整屏背景用）的长边像素。
+///
+/// 这张图会被拉伸到整块窗口，所以既不能太小（不然放大成一格一格的色块），
+/// 也不能大（模糊是要在后台算的）。一百八十已经足够铺满 5K 屏。
+const FROSTED_EDGE: u32 = 180;
+/// 磨砂版的高斯模糊半径：越大越像隔着毛玻璃，越大也越看不出封面的形状。
+const FROSTED_SIGMA: f32 = 5.;
+/// 磨砂版的饱和度倍数。
+///
+/// 糊掉之后颜色会互相摊薄，看着像一层灰；提一点饱和，玻璃后面才透得出封面的主色。
+const FROSTED_SATURATION: f32 = 1.45;
+
 /// 一首歌的封面状态。
 enum Entry {
     /// 排进队列了，还没读回来。
     Pending,
-    /// 读完了：`Some` 是有封面，`None` 是确认没有（别再读了）。
-    Done(Option<ImageSource>),
+    /// 读完了：`art` 是原图，`frosted` 是缩小 + 模糊过的版本。
+    Done {
+        art: Option<ImageSource>,
+        frosted: Option<ImageSource>,
+    },
 }
 
 /// 封面缓存的全局状态。
@@ -55,7 +70,22 @@ pub fn init(cx: &mut App) {
 /// 取已经解好的封面（渲染路径专用：命中不了就返回 `None`，不会等）。
 pub fn get(cx: &App, path: &Path) -> Option<ImageSource> {
     match cx.try_global::<Covers>()?.entries.get(path)? {
-        Entry::Done(Some(source)) => Some(source.clone()),
+        Entry::Done {
+            art: Some(source), ..
+        } => Some(source.clone()),
+        _ => None,
+    }
+}
+
+/// 取磨砂版封面：缩小再模糊过，铺满整屏当背景用。
+///
+/// 和 [`get`] 一样只查缓存；没命中返回 `None`，界面先画纯色底。
+pub fn frosted(cx: &App, path: &Path) -> Option<ImageSource> {
+    match cx.try_global::<Covers>()?.entries.get(path)? {
+        Entry::Done {
+            frosted: Some(source),
+            ..
+        } => Some(source.clone()),
         _ => None,
     }
 }
@@ -145,35 +175,106 @@ fn take_batch(cx: &mut App) -> Vec<PathBuf> {
     batch
 }
 
+/// 后台读完一首歌要交给主线程的东西。
+struct Loaded {
+    path: PathBuf,
+    cover: Option<tags::Cover>,
+    /// 磨砂版的编码后字节 + 格式。图片源只能在主线程建，所以先给字节。
+    frosted: Option<(ImageFormat, Vec<u8>)>,
+}
+
 /// 后台线程：一次读一批文件的内嵌封面（读不到就是 `None`，不算错误）。
-fn read_covers(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<tags::Cover>)> {
+///
+/// 顺手把磨砂版也做出来：解码 + 缩小 + 模糊都是几十毫秒的活，
+/// 放在渲染路径上会卡界面，放在这里正好和读盘一个线程干完。
+fn read_covers(paths: Vec<PathBuf>) -> Vec<Loaded> {
     paths
         .into_iter()
         .map(|path| {
             let cover = tags::read_cover(&path);
-            (path, cover)
+            let frosted = cover.as_ref().and_then(frosted_bytes);
+            Loaded {
+                path,
+                cover,
+                frosted,
+            }
         })
         .collect()
 }
 
+/// 把封面缩到 [`FROSTED_EDGE`] 再高斯模糊，得到一张「隔着毛玻璃看」的色雾。
+fn frosted_bytes(cover: &tags::Cover) -> Option<(ImageFormat, Vec<u8>)> {
+    let decoded = image::load_from_memory(&cover.bytes).ok()?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // 等比缩到长边 FROSTED_EDGE：铺满时按 Cover 裁，比例得和原图一致。
+    // 本来就比这还小的图不放大，省得把一张小图糊成一片。
+    let (target_w, target_h) = if width.max(height) <= FROSTED_EDGE {
+        (width, height)
+    } else {
+        let scale = FROSTED_EDGE as f32 / width.max(height) as f32;
+        (
+            ((width as f32 * scale).round() as u32).max(1),
+            ((height as f32 * scale).round() as u32).max(1),
+        )
+    };
+    let small = decoded.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle);
+    let mut small = small.to_rgba8();
+    saturate(&mut small, FROSTED_SATURATION);
+    let blurred = image::imageops::blur(&small, FROSTED_SIGMA);
+    let mut bytes = Vec::new();
+    blurred
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
+    Some((ImageFormat::Png, bytes))
+}
+
+/// 按亮度把颜色朝外推，`factor > 1` 更艳、`< 1` 更灰。
+fn saturate(image: &mut image::RgbaImage, factor: f32) {
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        let push = |channel: u8| (luma + (channel as f32 - luma) * factor).clamp(0., 255.) as u8;
+        *pixel = image::Rgba([push(r), push(g), push(b), a]);
+    }
+}
+
 /// 把读回来的结果放进缓存。图片源在这里建：`ImageSource` 不能跨线程。
-fn store(cx: &mut App, results: Vec<(PathBuf, Option<tags::Cover>)>) {
+fn store(cx: &mut App, results: Vec<Loaded>) {
     if cx.try_global::<Covers>().is_none() {
         return;
     }
     let covers = cx.global_mut::<Covers>();
-    for (path, cover) in results {
-        let source = cover.and_then(|cover| {
-            let size = cover.bytes.len();
-            if covers.bytes.saturating_add(size) > BYTE_BUDGET {
-                // 额度用完了：画占位，至少不会把内存吃干净。
-                return None;
+    for Loaded {
+        path,
+        cover,
+        frosted,
+    } in results
+    {
+        let (art, frosted) = match cover {
+            Some(cover) => {
+                let size = cover.bytes.len();
+                if covers.bytes.saturating_add(size) > BYTE_BUDGET {
+                    // 额度用完了：画占位，至少不会把内存吃干净。
+                    (None, None)
+                } else {
+                    covers.bytes += size;
+                    let art = source_for(&cover);
+                    // 磨砂版只有十几 KB，不占额度。
+                    let frosted = frosted.map(|(format, bytes)| {
+                        ImageSource::from(Arc::new(Image::from_bytes(format, bytes)))
+                    });
+                    (art, frosted)
+                }
             }
-            let source = source_for(&cover)?;
-            covers.bytes += size;
-            Some(source)
-        });
-        covers.entries.insert(path, Entry::Done(source));
+            None => (None, None),
+        };
+        covers.entries.insert(path, Entry::Done { art, frosted });
     }
 }
 
@@ -219,5 +320,36 @@ mod tests {
             mime: "image/png".into(),
         };
         assert!(source_for(&junk).is_none(), "解不了的字节不要送给渲染层");
+    }
+
+    /// 磨砂版：长边缩到 [`FROSTED_EDGE`]、比例保住、能重新解回来。
+    #[test]
+    fn the_frosted_copy_is_shrunk_and_decodable() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(400, 200, image::Rgba([200, 40, 40, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("编码测试图");
+        let cover = tags::Cover {
+            bytes: png,
+            mime: String::new(),
+        };
+
+        let (format, bytes) = frosted_bytes(&cover).expect("应能做出磨砂版");
+        assert!(
+            matches!(format, ImageFormat::Png),
+            "磨砂版按 PNG 交给渲染层"
+        );
+
+        let decoded = image::load_from_memory(&bytes).expect("磨砂版要能解回来");
+        assert_eq!(decoded.width(), FROSTED_EDGE, "长边缩到 FROSTED_EDGE");
+        assert_eq!(decoded.height(), FROSTED_EDGE / 2, "比例要保住");
+    }
+
+    /// 提饱和不能把中性灰推出色偏。
+    #[test]
+    fn saturating_leaves_gray_alone() {
+        let mut image = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 128, 255]));
+        saturate(&mut image, 2.);
+        assert_eq!(image.get_pixel(0, 0).0, [128, 128, 128, 255]);
     }
 }

@@ -4,7 +4,8 @@
 //! 最前，不会开出一堆重复的设置窗口。
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, px, size,
 };
 
 use crate::ui::theme::follow_system;
@@ -37,6 +38,8 @@ pub fn open(cx: &mut App) {
             size(px(940.), px(660.)),
             cx,
         ))),
+        // 与主窗口同一套毛玻璃：左栏画半透明底色，窗口背后的模糊透出来。
+        window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
 

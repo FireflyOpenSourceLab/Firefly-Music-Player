@@ -43,6 +43,8 @@ pub struct Sidebar {
     scroll: Option<gpui_kit::ScrollHandle>,
     roving_focus: bool,
     surface: bool,
+    /// 导航底色。`None` 按 `surface` 取主题色；毛玻璃窗口传半透明色进来。
+    background: Option<gpui_kit::Rgba>,
     children: Vec<AnyElement>,
 }
 impl Sidebar {
@@ -61,6 +63,7 @@ impl Sidebar {
             scroll: None,
             roving_focus: false,
             surface: false,
+            background: None,
             children: vec![],
         }
     }
@@ -80,6 +83,14 @@ impl Sidebar {
     /// second app sidebar. Give its rows [`SidebarItem::surface`] too.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
+        self
+    }
+    /// 直接指定导航底色，优先于 [`Sidebar::surface`]。
+    ///
+    /// 毛玻璃窗口把半透明色传进来，让窗口背后的模糊透过这一栏；底色之外
+    /// （文字色、悬停色）仍按侧边栏那套走。
+    pub fn background(mut self, color: gpui_kit::Rgba) -> Self {
+        self.background = Some(color);
         self
     }
     /// Override the content inset, for example zero for full-width mail rows.
@@ -145,7 +156,9 @@ impl RenderOnce for Sidebar {
         }
         let theme = UiTheme::read(cx).clone();
         let spacing = theme.spacing.unit;
-        let (color, foreground) = if self.surface {
+        let (color, foreground) = if let Some(background) = self.background {
+            (background, theme.colors.sidebar_foreground)
+        } else if self.surface {
             (theme.colors.muted, theme.colors.foreground)
         } else {
             (theme.colors.sidebar, theme.colors.sidebar_foreground)
@@ -457,6 +470,9 @@ pub struct SidebarItem {
     size: SidebarItemSize,
     outline: bool,
     surface: bool,
+    /// 静止态不铺底色，只在悬停/选中时给一层半透明药丸。
+    /// 毛玻璃侧边栏必须打开：否则每一项都是一块实色，把背后的模糊切成一个个方块。
+    ghost: bool,
     expanded: Option<bool>,
     on_activate: Option<ActivateHandler>,
 }
@@ -478,6 +494,7 @@ impl SidebarItem {
             size: SidebarItemSize::Default,
             outline: false,
             surface: false,
+            ghost: false,
             expanded: None,
             on_activate: None,
         }
@@ -491,6 +508,14 @@ impl SidebarItem {
     /// Marks the current destination with shadcn's active background and medium weight.
     pub fn selected(mut self, value: bool) -> Self {
         self.selected = value;
+        self
+    }
+    /// 静止态不铺底色，悬停/选中只给一层半透明药丸。
+    ///
+    /// 半透明侧边栏（毛玻璃窗口）上用这个：默认的实色 `sidebar` 底会把整栏切成
+    /// 一个个方块，背后的模糊也就断了。药丸用 55% 的 accent，悬停和选中都还看得出来。
+    pub fn ghost(mut self) -> Self {
+        self.ghost = true;
         self
     }
     /// Prevents activation using the shared GPUI Kit button guard.
@@ -610,6 +635,12 @@ impl RenderOnce for SidebarItem {
             )
         };
         let collapsed = self.collapsed;
+        // 透明模式：底色让给下面的玻璃，只留半透明的悬停/选中药丸。
+        let (rest, active) = if self.ghost {
+            (rest.opacity(0.), active.opacity(0.55))
+        } else {
+            (rest, active)
+        };
         let mut accessible = self.label.to_string();
         if let Some(text) = self
             .label_suffix
@@ -898,6 +929,11 @@ pub struct SidebarLayout {
     rail: bool,
     /// 是否在侧边栏与内容区之间画 1px 边缘线；关闭后两者只靠底色区分。
     edge_border: bool,
+    /// 导航一侧的底色。`None` 用主题的 `sidebar`；毛玻璃窗口传半透明色进来。
+    surface: Option<gpui_kit::Rgba>,
+    /// 内容一侧的底色。`None` 用主题的 `background`；毛玻璃窗口设成透明，
+    /// 否则内容区下面垫的实色会透过页面的圆角缺口，把缺口变成和页面一样的颜色。
+    content_surface: Option<gpui_kit::Rgba>,
     sidebar: AnyElement,
     content: AnyElement,
     on_change: StateHandler,
@@ -919,6 +955,8 @@ impl SidebarLayout {
             mobile_width: None,
             rail: false,
             edge_border: true,
+            surface: None,
+            content_surface: None,
             sidebar: gpui_kit::Empty.into_any_element(),
             content: gpui_kit::Empty.into_any_element(),
             on_change: Rc::new(|_, _, _| {}),
@@ -958,6 +996,27 @@ impl SidebarLayout {
     /// 关掉后两者只靠底色与内容区的圆角区分，适合无缝外壳式布局。
     pub fn edge_border(mut self, bordered: bool) -> Self {
         self.edge_border = bordered;
+        self
+    }
+    /// 导航一侧的底色；毛玻璃窗口传半透明色，让窗口背后的模糊透出来。
+    pub fn surface(mut self, color: gpui_kit::Rgba) -> Self {
+        self.surface = Some(color);
+        self
+    }
+    /// 外壳不铺底色，交给导航栏与内容各画自己的一层。
+    ///
+    /// 毛玻璃窗口必须用这个而不是 [`SidebarLayout::surface`]：两层半透明叠在一起
+    /// 透光率相乘，玻璃会变成实色。用透明色铺满一层则不影响合成。
+    pub fn transparent_surface(mut self) -> Self {
+        self.surface = Some(gpui_kit::rgba(0x0000_0000));
+        self
+    }
+    /// 内容一侧不铺底色，让上层（半透明的页面外壳）直接落在窗口背景上。
+    ///
+    /// 毛玻璃窗口要的就是这个：内容区若保留主题的 `background` 实色，
+    /// 页面左上角圆角缺口露出来的就是那块实色，看起来圆角像被填平了。
+    pub fn transparent_content(mut self) -> Self {
+        self.content_surface = Some(gpui_kit::rgba(0x0000_0000));
         self
     }
     /// Set the navigation edge.
@@ -1068,7 +1127,7 @@ impl RenderOnce for SidebarLayout {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme.colors.background)
+            .bg(self.content_surface.unwrap_or(theme.colors.background))
             .when(inset, |el| {
                 el.m(s * 2_f32)
                     .when(!collapsed && side == SidebarSide::Left, |el| el.ml(px(0.)))
@@ -1083,7 +1142,7 @@ impl RenderOnce for SidebarLayout {
             .min_w_0()
             .min_h_0()
             .flex()
-            .bg(theme.colors.sidebar)
+            .bg(self.surface.unwrap_or(theme.colors.sidebar))
             .map(|el| text::sm(el, &theme))
             .when(side == SidebarSide::Right, |el| el.flex_row_reverse())
             .on_key_down(move |event, window, cx| {

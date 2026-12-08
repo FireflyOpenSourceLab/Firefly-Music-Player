@@ -180,8 +180,13 @@ impl Global for ThemePair {}
 /// application follows it. Call it for each window the application opens and
 /// keep the subscription; `app::run` does this for the first window.
 pub fn follow_system(window: &mut Window, cx: &mut App) -> Subscription {
-    UiTheme::apply_appearance(cx);
-    window.observe_window_appearance(|_, cx| UiTheme::apply_appearance(cx))
+    // 用窗口自己报的外观，而不是 App 级查询：AppKit 在
+    // `viewDidChangeEffectiveAppearance` 期间，`NSApp.effectiveAppearance`
+    // 可能还没更新，读它会拿到切换前的那一套，表现就是「系统变了、程序没变」。
+    UiTheme::apply_appearance_of(window.appearance(), cx);
+    window.observe_window_appearance(|window, cx| {
+        UiTheme::apply_appearance_of(window.appearance(), cx)
+    })
 }
 
 /// Semantic colors consumed by installed components.
@@ -915,10 +920,18 @@ impl UiTheme {
 
     /// Installs the pair member the appearance selects, if a pair is installed.
     fn apply_appearance(cx: &mut App) {
+        Self::apply_appearance_of(cx.window_appearance(), cx);
+    }
+
+    /// Installs the pair member `system` selects, if a pair is installed.
+    ///
+    /// [`follow_system`] passes the window's own appearance here, so a system
+    /// change lands on the same frame it is reported.
+    pub fn apply_appearance_of(system: WindowAppearance, cx: &mut App) {
         let Some(pair) = cx.try_global::<ThemePair>().cloned() else {
             return;
         };
-        let theme = match pair.appearance.resolve(cx.window_appearance()) {
+        let theme = match pair.appearance.resolve(system) {
             ThemeMode::Light => pair.light,
             ThemeMode::Dark => pair.dark,
         };
